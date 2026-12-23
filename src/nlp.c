@@ -1,69 +1,22 @@
 #include "codec2_internal.h"
 #include "nlp.h"
+#include "exactf.h"
 #include <string.h>
+#include "tables.h"
 
-/* original taps, but re-ordered in a polyphase filter bank */
-const float nlp_fir_poly[NLP_NPHASE * NLP_TAPS_PP] = {
-    // phase 0
-    -0.00108181240f,
-    0.00200298490f,
-    0.00080284511f,
-    -0.02092061000f,
-    0.08630594400f,
-    0.13674206000f,
-    0.00322047750f,
-    -0.01170581000f,
-    0.00514494150f,
-    -0.00092768838f,
-
-    // phase 1
-    -0.00110083440f,
-    0.00370585090f,
-    -0.00482046100f,
-    -0.01280883100f,
-    0.11480192000f,
-    0.11480192000f,
-    -0.01280883100f,
-    -0.00482046100f,
-    0.00370585090f,
-    -0.00110083440f,
-
-    // phase 2
-    -0.00092768838f,
-    0.00514494150f,
-    -0.01170581000f,
-    0.00322047750f,
-    0.13674206000f,
-    0.08630594400f,
-    -0.02092061000f,
-    0.00080284511f,
-    0.00200298490f,
-    -0.00108181240f,
-
-    // phase 3
-    -0.00042289438f,
-    0.00559246660f,
-    -0.01819927500f,
-    0.02668381100f,
-    0.14867556000f,
-    0.05552062400f,
-    -0.02206528200f,
-    0.00430367540f,
-    0.00055034190f,
-    0.00000000000f,
-
-    // phase 4
-    0.00055034190f,
-    0.00430367540f,
-    -0.02206528200f,
-    0.05552062400f,
-    0.14867556000f,
-    0.02668381100f,
-    -0.01819927500f,
-    0.00559246660f,
-    -0.00042289438f,
-    0.00000000000f,
-};
+const float nlp_fir[NLP_NTAP] = {
+    -1.0818124e-03f, -1.1008344e-03f, -9.2768838e-04f, -4.2289438e-04f,
+    5.5034190e-04f, 2.0029849e-03f, 3.7058509e-03f, 5.1449415e-03f,
+    5.5924666e-03f, 4.3036754e-03f, 8.0284511e-04f, -4.8204610e-03f,
+    -1.1705810e-02f, -1.8199275e-02f, -2.2065282e-02f, -2.0920610e-02f,
+    -1.2808831e-02f, 3.2204775e-03f, 2.6683811e-02f, 5.5520624e-02f,
+    8.6305944e-02f, 1.1480192e-01f, 1.3674206e-01f, 1.4867556e-01f,
+    1.4867556e-01f, 1.3674206e-01f, 1.1480192e-01f, 8.6305944e-02f,
+    5.5520624e-02f, 2.6683811e-02f, 3.2204775e-03f, -1.2808831e-02f,
+    -2.0920610e-02f, -2.2065282e-02f, -1.8199275e-02f, -1.1705810e-02f,
+    -4.8204610e-03f, 8.0284511e-04f, 4.3036754e-03f, 5.5924666e-03f,
+    5.1449415e-03f, 3.7058509e-03f, 2.0029849e-03f, 5.5034190e-04f,
+    -4.2289438e-04f, -9.2768838e-04f, -1.1008344e-03f, -1.0818124e-03f};
 
 static float post_process_sub_multiples(complex_t *Fw, float gmax, int gmax_bin, float *prev_f0)
 {
@@ -83,17 +36,17 @@ static float post_process_sub_multiples(complex_t *Fw, float gmax, int gmax_bin,
     while (gmax_bin / mult >= min_bin)
     {
         b = gmax_bin / mult; /* determine search interval */
-        bmin = 0.8f * b;
-        bmax = 1.2f * b;
+        bmin = 4 * b / 5; /* 0.8 b */
+        bmax = 6 * b / 5; /* 1.2 b */
         if (bmin < min_bin)
             bmin = min_bin;
 
         /* lower threshold to favour previous frames pitch estimate,
             this is a form of pitch tracking */
         if ((prev_f0_bin > bmin) && (prev_f0_bin < bmax))
-            thresh = CNLP * 0.5f * gmax;
+            thresh = MULF(gmax, CNLP * 0.5);
         else
-            thresh = CNLP * gmax;
+            thresh = MULF(gmax, CNLP);
 
         lmax = 0;
         lmax_bin = bmin;
@@ -151,59 +104,49 @@ float nlp(
     for (int i = START_POS; i < m; i++)
     { /* notch filter at DC */
         notch = nlp->sq[i] - nlp->mem_x;
-        notch += COEFF * nlp->mem_y;
+        notch = MULADDF(notch, nlp->mem_y, COEFF);
         nlp->mem_x = nlp->sq[i];
         nlp->mem_y = notch;
         nlp->sq[i] = notch + 1.0f; /* With 0 input vectors to codec,
-                                      kiss_fft() would take a long
-                                      time to execute when running in
-                                      real time.  Problem was traced
-                                      to kiss_fft function call in
-                                      this function. Adding this small
-                                      constant fixed problem.  Not
-                                      exactly sure why. */
+                                     kiss_fft() would take a long
+                                     time to execute when running in
+                                     real time.  Problem was traced
+                                     to kiss_fft function call in
+                                     this function. Adding this small
+                                     constant fixed problem.  Not
+                                     exactly sure why. */
     }
 
-    /* decimating polyphase FIR filter */
+    /* decimating FIR filter, summed in the order of the reference */
     /* push left */
     memmove(nlp->sq_fir, nlp->sq_fir + d, (NDEC - d) * sizeof(float));
 
     for (int i = 0; i < d; i++)
     {
-        int idx = START_POS + NLP_NPHASE * i;
+        const float *x = &nlp->sq[START_POS + DEC * i - (NLP_NTAP - 1)];
         float acc = 0.0f;
 
-        for (int p = 0; p < NLP_NPHASE; p++)
+        for (int j = 0; j < NLP_NTAP; j += 4)
         {
-            const float *restrict h = &nlp_fir_poly[p * NLP_TAPS_PP];
-            int base = idx - p;
-
-            acc += h[0] * nlp->sq[base - 0 * NLP_NPHASE];
-            acc += h[1] * nlp->sq[base - 1 * NLP_NPHASE];
-            acc += h[2] * nlp->sq[base - 2 * NLP_NPHASE];
-            acc += h[3] * nlp->sq[base - 3 * NLP_NPHASE];
-            acc += h[4] * nlp->sq[base - 4 * NLP_NPHASE];
-            acc += h[5] * nlp->sq[base - 5 * NLP_NPHASE];
-            acc += h[6] * nlp->sq[base - 6 * NLP_NPHASE];
-            acc += h[7] * nlp->sq[base - 7 * NLP_NPHASE];
-            acc += h[8] * nlp->sq[base - 8 * NLP_NPHASE];
-            acc += h[9] * nlp->sq[base - 9 * NLP_NPHASE];
+            acc += x[j] * nlp_fir[j];
+            acc += x[j + 1] * nlp_fir[j + 1];
+            acc += x[j + 2] * nlp_fir[j + 2];
+            acc += x[j + 3] * nlp_fir[j + 3];
         }
 
         nlp->sq_fir[NDEC - d + i] = acc; /* overwrite with d=16 fresh samples */
     }
 
     /* Decimate and DFT */
-    memset(nlp->fftr_buff, 0, sizeof(nlp->fftr_buff));
-
     for (int i = 0; i < NDEC; i++)
     {
         nlp->fftr_buff[i] = nlp->sq_fir[i] * nlp->w[i];
     }
 
-    kiss_fftr(nlp->fftr_cfg, nlp->fftr_buff, Fw);
+    kiss_fftr_head(nlp->fftr_cfg, nlp->fftr_buff, NDEC, Fw); /* the rest is zero */
 
-    for (int i = 0; i < PE_FFT_SIZE / 2 + 1; i++)
+    /* the peak search below looks at bins up to PE_FFT_SIZE * DEC / P_MIN and their neighbours */
+    for (int i = 0; i <= PE_FFT_SIZE * DEC / P_MIN + 1; i++)
     {
         Fw[i].r = Fw[i].r * Fw[i].r + Fw[i].i * Fw[i].i;
     }
@@ -249,7 +192,7 @@ void nlp_init(nlp_t *nlp)
 
     for (int i = 0; i < NDEC; i++)
     {
-        nlp->w[i] = 0.5f - 0.5f * cosf(TWO_PI * i / (NDEC - 1));
+        nlp->w[i] = 0.5f - 0.5f * NLP_WINDOW_COS(i);
     }
 
     memset(nlp->sq, 0, sizeof(nlp->sq));

@@ -9,7 +9,7 @@
 /* kiss_fft.h
    defines kiss_fft_scalar as either short or a float type
    and defines
-   typedef struct { kiss_fft_scalar r; kiss_fft_scalar i; }kiss_fft_cpx; */
+   kiss_fft_cpx is a struct of two kiss_fft_scalar, r and i */
 
 #ifndef _kiss_fft_guts_h
 #define _kiss_fft_guts_h
@@ -28,7 +28,11 @@ struct kiss_fft_state{
     int nfft;
     int inverse;
     int factors[2*MAXFACTORS];
+#if C2M_FFT_TABLES_IN_FLASH
+    const kiss_fft_cpx *twiddles; /* of the forward FFT, also for the inverse one */
+#else
     kiss_fft_cpx twiddles[1];
+#endif
 };
 
 /*
@@ -87,6 +91,10 @@ struct kiss_fft_state{
 #define C_MUL(m,a,b) \
     do{ (m).r = (a).r*(b).r - (a).i*(b).i;\
         (m).i = (a).r*(b).i + (a).i*(b).r; }while(0)
+/* a * conj(b), the same floats as C_MUL with -b.i */
+#define C_MULC(m,a,b) \
+    do{ (m).r = (a).r*(b).r + (a).i*(b).i;\
+        (m).i = (a).i*(b).r - (a).r*(b).i; }while(0)
 #   define C_FIXDIV(c,div) /* NOOP */
 #   define C_MULBYSCALAR( c, s ) \
     do{ (c).r *= (s);\
@@ -125,44 +133,29 @@ struct kiss_fft_state{
 
 
 #ifdef FIXED_POINT
-#  define KISS_FFT_COS(phase)  floor(0.5f+SAMP_MAX * cos (phase))
-#  define KISS_FFT_SIN(phase)  floor(0.5f+SAMP_MAX * sin (phase))
+#  define KISS_FFT_COS(phase)  floor(.5+SAMP_MAX * cos (phase))
+#  define KISS_FFT_SIN(phase)  floor(.5+SAMP_MAX * sin (phase))
 #  define HALF_OF(x) ((x)>>1)
 #elif defined(USE_SIMD)
 #  define KISS_FFT_COS(phase) _mm_set1_ps( cos(phase) )
 #  define KISS_FFT_SIN(phase) _mm_set1_ps( sin(phase) )
-#  define HALF_OF(x) ((x)*_mm_set1_ps(0.5f))
+#  define HALF_OF(x) ((x)*_mm_set1_ps(.5))
 #else
-#  define KISS_FFT_COS(phase) (kiss_fft_scalar) cos(phase)
-#  define KISS_FFT_SIN(phase) (kiss_fft_scalar) sin(phase)
-#  define HALF_OF(x) ((x)*((kiss_fft_scalar)0.5f))
+#  define KISS_FFT_COS(phase) (kiss_fft_scalar) cosf(phase)
+#  define KISS_FFT_SIN(phase) (kiss_fft_scalar) sinf(phase)
+#  define HALF_OF(x) ((x)*((kiss_fft_scalar).5))
 #endif
 
-#if defined(__has_builtin)
-#  if __has_builtin(__builtin_sincosf)
-#    define sincosf __builtin_sincosf
-#    define HAS_SINCOSF 1
-#  endif
-#endif
-
-
-#if !defined(FIXED_POINT) && !defined(USE_SIMD) && HAS_SINCOSF
-#  pragma message "kf_cexp: using sincosf (fast path)"
-#  define  kf_cexp(x,phase) \
-     do{ \
-       sincosf(phase, &(x)->i, &(x)->r);\
-     }while(0)
-#else // use the default kiss fft function
-#  define  kf_cexp(x,phase) \
-     do{ \
+#define  kf_cexp(x,phase) \
+    do{ \
         (x)->r = KISS_FFT_COS(phase);\
         (x)->i = KISS_FFT_SIN(phase);\
-      }while(0)
-#endif
+    }while(0)
+
 
 /* a debugging function */
 #define pcpx(c)\
-    KISS_FFT_DEBUG("%g + %gi\n",(float)((c)->r),(float)((c)->i))
+    KISS_FFT_DEBUG("%g + %gi\n",(double)((c)->r),(double)((c)->i))
 
 
 #ifdef KISS_FFT_USE_ALLOCA

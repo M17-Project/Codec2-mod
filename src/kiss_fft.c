@@ -7,11 +7,85 @@
  */
 
 #include <stdint.h>
+#include <string.h>
 #include "../inc/_kiss_fft_guts.h"
+#include "../inc/exactf.h"
+#include "tables.h"
 /* The guts header contains all the multiplication and addition macros that are defined for
  fixed or floating point complex numbers.  It also delares the kf_ internal functions.
  */
 
+/* multiply by a twiddle factor. The tables in flash are those of the forward FFT */
+#if C2M_FFT_TABLES_IN_FLASH
+#define TW_MUL(m,a,b) do{ if (inverse) C_MULC(m,a,b); else C_MUL(m,a,b); }while(0)
+#else
+#define TW_MUL(m,a,b) C_MUL(m,a,b)
+#endif
+
+static inline __attribute__((always_inline)) void bfly4(
+        kiss_fft_cpx * Fout,
+        const size_t fstride,
+        const kiss_fft_cfg st,
+        const size_t m,
+        const int inverse
+        )
+{
+    const kiss_fft_cpx *tw1,*tw2,*tw3;
+    kiss_fft_cpx scratch[6];
+    size_t k=m;
+    const size_t m2=2*m;
+    const size_t m3=3*m;
+
+
+    tw3 = tw2 = tw1 = st->twiddles;
+
+    do {
+        C_FIXDIV(*Fout,4); C_FIXDIV(Fout[m],4); C_FIXDIV(Fout[m2],4); C_FIXDIV(Fout[m3],4);
+
+        TW_MUL(scratch[0],Fout[m] , *tw1 );
+        TW_MUL(scratch[1],Fout[m2] , *tw2 );
+        TW_MUL(scratch[2],Fout[m3] , *tw3 );
+
+        C_SUB( scratch[5] , *Fout, scratch[1] );
+        C_ADDTO(*Fout, scratch[1]);
+        C_ADD( scratch[3] , scratch[0] , scratch[2] );
+        C_SUB( scratch[4] , scratch[0] , scratch[2] );
+        C_SUB( Fout[m2], *Fout, scratch[3] );
+        tw1 += fstride;
+        tw2 += fstride*2;
+        tw3 += fstride*3;
+        C_ADDTO( *Fout , scratch[3] );
+
+        if(inverse) {
+            Fout[m].r = scratch[5].r - scratch[4].i;
+            Fout[m].i = scratch[5].i + scratch[4].r;
+            Fout[m3].r = scratch[5].r + scratch[4].i;
+            Fout[m3].i = scratch[5].i - scratch[4].r;
+        }else{
+            Fout[m].r = scratch[5].r + scratch[4].i;
+            Fout[m].i = scratch[5].i - scratch[4].r;
+            Fout[m3].r = scratch[5].r - scratch[4].i;
+            Fout[m3].i = scratch[5].i + scratch[4].r;
+        }
+        ++Fout;
+    }while(--k);
+}
+
+static void kf_bfly4(
+        kiss_fft_cpx * Fout,
+        const size_t fstride,
+        const kiss_fft_cfg st,
+        const size_t m
+        )
+{
+    /* two copies, without the test in the loop */
+    if (st->inverse)
+        bfly4(Fout, fstride, st, m, 1);
+    else
+        bfly4(Fout, fstride, st, m, 0);
+}
+
+#if !C2M_FFT_TABLES_IN_FLASH /* there only 256 = 4^4 points */
 static void kf_bfly2(
         kiss_fft_cpx * Fout,
         const size_t fstride,
@@ -33,54 +107,6 @@ static void kf_bfly2(
         ++Fout2;
         ++Fout;
     }while (--m);
-}
-
-static void kf_bfly4(
-        kiss_fft_cpx * Fout,
-        const size_t fstride,
-        const kiss_fft_cfg st,
-        const size_t m
-        )
-{
-    kiss_fft_cpx *tw1,*tw2,*tw3;
-    kiss_fft_cpx scratch[6];
-    size_t k=m;
-    const size_t m2=2*m;
-    const size_t m3=3*m;
-
-
-    tw3 = tw2 = tw1 = st->twiddles;
-
-    do {
-        C_FIXDIV(*Fout,4); C_FIXDIV(Fout[m],4); C_FIXDIV(Fout[m2],4); C_FIXDIV(Fout[m3],4);
-
-        C_MUL(scratch[0],Fout[m] , *tw1 );
-        C_MUL(scratch[1],Fout[m2] , *tw2 );
-        C_MUL(scratch[2],Fout[m3] , *tw3 );
-
-        C_SUB( scratch[5] , *Fout, scratch[1] );
-        C_ADDTO(*Fout, scratch[1]);
-        C_ADD( scratch[3] , scratch[0] , scratch[2] );
-        C_SUB( scratch[4] , scratch[0] , scratch[2] );
-        C_SUB( Fout[m2], *Fout, scratch[3] );
-        tw1 += fstride;
-        tw2 += fstride*2;
-        tw3 += fstride*3;
-        C_ADDTO( *Fout , scratch[3] );
-
-        if(st->inverse) {
-            Fout[m].r = scratch[5].r - scratch[4].i;
-            Fout[m].i = scratch[5].i + scratch[4].r;
-            Fout[m3].r = scratch[5].r + scratch[4].i;
-            Fout[m3].i = scratch[5].i - scratch[4].r;
-        }else{
-            Fout[m].r = scratch[5].r + scratch[4].i;
-            Fout[m].i = scratch[5].i - scratch[4].r;
-            Fout[m3].r = scratch[5].r - scratch[4].i;
-            Fout[m3].i = scratch[5].i + scratch[4].r;
-        }
-        ++Fout;
-    }while(--k);
 }
 
 static void kf_bfly3(
@@ -229,6 +255,23 @@ static void kf_bfly_generic(
     }
     KISS_FFT_TMP_FREE(scratch);
 }
+#endif
+
+static inline void kf_bfly(kiss_fft_cpx *Fout, const size_t fstride, const kiss_fft_cfg st, int m, int p)
+{
+#if C2M_FFT_TABLES_IN_FLASH
+    (void)p;
+    kf_bfly4(Fout,fstride,st,m);
+#else
+    switch (p) {
+        case 2: kf_bfly2(Fout,fstride,st,m); break;
+        case 3: kf_bfly3(Fout,fstride,st,m); break;
+        case 4: kf_bfly4(Fout,fstride,st,m); break;
+        case 5: kf_bfly5(Fout,fstride,st,m); break;
+        default: kf_bfly_generic(Fout,fstride,st,m,p); break;
+    }
+#endif
+}
 
 static
 void kf_work(
@@ -258,13 +301,7 @@ void kf_work(
             kf_work( Fout +k*m, f+ fstride*in_stride*k,fstride*p,in_stride,factors,st);
         // all threads have joined by this point
 
-        switch (p) {
-            case 2: kf_bfly2(Fout,fstride,st,m); break;
-            case 3: kf_bfly3(Fout,fstride,st,m); break;
-            case 4: kf_bfly4(Fout,fstride,st,m); break;
-            case 5: kf_bfly5(Fout,fstride,st,m); break;
-            default: kf_bfly_generic(Fout,fstride,st,m,p); break;
-        }
+        kf_bfly(Fout,fstride,st,m,p);
         return;
     }
 #endif
@@ -288,13 +325,83 @@ void kf_work(
     Fout=Fout_beg;
 
     // recombine the p smaller DFTs
-    switch (p) {
-        case 2: kf_bfly2(Fout,fstride,st,m); break;
-        case 3: kf_bfly3(Fout,fstride,st,m); break;
-        case 4: kf_bfly4(Fout,fstride,st,m); break;
-        case 5: kf_bfly5(Fout,fstride,st,m); break;
-        default: kf_bfly_generic(Fout,fstride,st,m,p); break;
+    kf_bfly(Fout,fstride,st,m,p);
+}
+
+/* First stages of an FFT whose input is zero from index nonzero on. The zero samples are neither read nor
+   transformed. The results are the same as those of kf_work() on a zero-padded input. off: index of f[0]. */
+static void kf_work_head(
+        kiss_fft_cpx * Fout,
+        const kiss_fft_cpx * f,
+        const size_t off,
+        const size_t fstride,
+        const size_t nonzero,
+        int * factors,
+        const kiss_fft_cfg st
+        )
+{
+    const int p=factors[0], m=factors[1];
+
+    if (p != 4 || off + 3*fstride < nonzero) { /* all parts have data (or not radix 4) */
+        for (int k=0;k<p;++k) {
+            if (m==1)
+                Fout[k] = off + k*fstride < nonzero ? f[off + k*fstride] : (kiss_fft_cpx){0, 0};
+            else if (off + k*fstride < nonzero)
+                kf_work_head(Fout + k*m, f, off + k*fstride, fstride*p, nonzero, factors+2, st);
+            else
+                memset(Fout + k*m, 0, m*sizeof(*Fout));
+        }
+        kf_bfly(Fout,fstride,st,m,p);
+        return;
     }
+
+    if (m==1)
+        Fout[0] = f[off];
+    else
+        kf_work_head(Fout, f, off, fstride*4, nonzero, factors+2, st);
+
+    if (off + fstride >= nonzero) { /* only the first of four parts: the butterfly just copies it */
+        for (int k=1;k<4;++k)
+            memcpy(Fout + k*m, Fout, m*sizeof(*Fout));
+        return;
+    }
+
+    /* two or three parts */
+    const int third = off + 2*fstride < nonzero;
+    for (int k=1;k<=1+third;++k) {
+        if (m==1)
+            Fout[k] = f[off + k*fstride];
+        else
+            kf_work_head(Fout + k*m, f, off + k*fstride, fstride*4, nonzero, factors+2, st);
+    }
+    if (third) {
+        memset(Fout + 3*m, 0, m*sizeof(*Fout));
+        kf_bfly4(Fout,fstride,st,m);
+        return;
+    }
+    const int inverse = st->inverse;
+    const kiss_fft_cpx * tw = st->twiddles;
+    for (int k=0;k<m;++k, tw+=fstride) {
+        kiss_fft_cpx a = Fout[k], t;
+        TW_MUL(t, Fout[k+m], *tw);
+        kiss_fft_cpx r = { t.i, -t.r }; /* -j t */
+        if (inverse) {
+            r.r = -t.i;
+            r.i = t.r;
+        }
+        C_ADD(Fout[k], a, t);
+        C_ADD(Fout[k+m], a, r);
+        C_SUB(Fout[k+2*m], a, t);
+        C_SUB(Fout[k+3*m], a, r);
+    }
+}
+
+void kiss_fft_head(kiss_fft_cfg st,const kiss_fft_cpx *fin,kiss_fft_cpx *fout,int nonzero)
+{
+    if (nonzero >= st->nfft)
+        kf_work( fout, fin, 1, 1, st->factors, st );
+    else
+        kf_work_head( fout, fin, 0, 1, nonzero, st->factors, st );
 }
 
 /*  facbuf is populated by p1,m1,p2,m2, ...
@@ -305,8 +412,9 @@ static
 void kf_factor(int n,int * facbuf)
 {
     int p=4;
-    float floor_sqrt;
-    floor_sqrt = floorf(sqrtf(n));
+    int floor_sqrt=1;
+    while ((floor_sqrt+1)*(floor_sqrt+1) <= n)
+        ++floor_sqrt;
 
     /*factor out powers of 4, powers of 2, then any remaining primes */
     do {
@@ -341,8 +449,14 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
     if ((long unsigned int)nfft >= (SIZE_MAX - 2*sizeof(struct kiss_fft_state))/sizeof(kiss_fft_cpx))
         return NULL;
 
+#if C2M_FFT_TABLES_IN_FLASH
+    if (nfft != 256)
+        return NULL;
+    size_t memneeded = KISS_FFT_ALIGN_SIZE_UP(sizeof(struct kiss_fft_state));
+#else
     size_t memneeded = KISS_FFT_ALIGN_SIZE_UP(sizeof(struct kiss_fft_state)
         + sizeof(kiss_fft_cpx)*(nfft-1)); /* twiddle factors*/
+#endif
 
     if ( lenmem==NULL ) {
         st = ( kiss_fft_cfg)KISS_FFT_MALLOC( memneeded );
@@ -352,17 +466,27 @@ kiss_fft_cfg kiss_fft_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem 
         *lenmem = memneeded;
     }
     if (st) {
-        int i;
         st->nfft=nfft;
         st->inverse = inverse_fft;
 
-        for (i=0;i<nfft;++i) {
-            const float pi=3.141592653589793238462643383279502884197169399375105820974944;
-            float phase = -2.0f*pi*i / nfft;
+#if C2M_FFT_TABLES_IN_FLASH
+        st->twiddles = fft_twiddles;
+#else
+        for (int i=0;i<nfft;++i) {
+#if !C2M_COMPUTE_TABLES
+            if (nfft == 256) {
+                st->twiddles[i].r = fft_twiddles[i].r;
+                st->twiddles[i].i = inverse_fft ? -fft_twiddles[i].i : fft_twiddles[i].i;
+                continue;
+            }
+#endif
+            /* exact for the power-of-two sizes used here */
+            float phase = MULF((float)i, -2*DBL(3.141592653589793238462643383279502884197169399375105820974944)) / nfft;
             if (st->inverse)
                 phase = -phase;
             kf_cexp(st->twiddles+i, phase );
         }
+#endif
 
         kf_factor(nfft,st->factors);
     }

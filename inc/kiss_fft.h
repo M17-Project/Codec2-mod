@@ -9,6 +9,27 @@
 #ifndef KISS_FFT_H
 #define KISS_FFT_H
 
+/* Options that change the size of the encoder and decoder states. Define them for the whole project, not only
+   for the codec's files. */
+
+/* 1: calculate the windows and FFT tables with cosf() and sinf() at init instead of storing them in flash.
+   Takes less flash, but more RAM and a longer init. The bitstream then depends on the C library's rounding, and
+   with newlib a few bits differ from the reference. */
+#ifndef C2M_COMPUTE_TABLES
+#define C2M_COMPUTE_TABLES 0
+#endif
+
+/* 1: use the FFT tables directly from flash.
+   0: copy them into every encoder/decoder state. Takes 3 KiB more RAM in the encoder and 6 KiB in the decoder,
+      may be faster if the flash is slow (e.g. external). Same results. */
+#ifndef C2M_FFT_TABLES_IN_FLASH
+#define C2M_FFT_TABLES_IN_FLASH (!C2M_COMPUTE_TABLES)
+#endif
+
+#if C2M_COMPUTE_TABLES && C2M_FFT_TABLES_IN_FLASH
+#error "Codec2-mod: C2M_COMPUTE_TABLES=1 needs C2M_FFT_TABLES_IN_FLASH=0"
+#endif
+
 #include <stdlib.h>
 #include <stdio.h>
 #include <math.h>
@@ -96,7 +117,7 @@ typedef struct kiss_fft_state* kiss_fft_cfg;
  *  
  *  Initialize a FFT (or IFFT) algorithm's cfg/state buffer.
  *
- *  typical usage:      kiss_fft_cfg mycfg=kiss_fft_alloc(1024,0,NULL,NULL);
+ *  typical usage:      kiss_fft_cfg mycfg=kiss_fft_alloc(1024,0,NULL,NULL)
  *
  *  The return value from fft_alloc is a cfg buffer used internally
  *  by the fft routine or NULL.
@@ -126,6 +147,9 @@ kiss_fft_cfg KISS_FFT_API kiss_fft_alloc(int nfft,int inverse_fft,void * mem,siz
  * Note that each element is complex and can be accessed like
     f[k].r and f[k].i
  * */
+/* kiss_fft() for input that is zero from index nonzero on. Those samples are not read. fin != fout. */
+void KISS_FFT_API kiss_fft_head(kiss_fft_cfg cfg,const kiss_fft_cpx *fin,kiss_fft_cpx *fout,int nonzero);
+
 void KISS_FFT_API kiss_fft(kiss_fft_cfg cfg,const kiss_fft_cpx *fin,kiss_fft_cpx *fout);
 
 /*
