@@ -9,7 +9,7 @@
 /* kiss_fft.h
    defines kiss_fft_scalar as either short or a float type
    and defines
-   typedef struct { kiss_fft_scalar r; kiss_fft_scalar i; }kiss_fft_cpx; */
+   kiss_fft_cpx is a struct of two kiss_fft_scalar, r and i */
 
 #ifndef _kiss_fft_guts_h
 #define _kiss_fft_guts_h
@@ -28,7 +28,11 @@ struct kiss_fft_state{
     int nfft;
     int inverse;
     int factors[2*MAXFACTORS];
+#if C2M_FFT_TABLES_IN_FLASH
+    const kiss_fft_cpx *twiddles; /* of the forward FFT, also for the inverse one */
+#else
     kiss_fft_cpx twiddles[1];
+#endif
 };
 
 /*
@@ -87,6 +91,10 @@ struct kiss_fft_state{
 #define C_MUL(m,a,b) \
     do{ (m).r = (a).r*(b).r - (a).i*(b).i;\
         (m).i = (a).r*(b).i + (a).i*(b).r; }while(0)
+/* a * conj(b), the same floats as C_MUL with -b.i */
+#define C_MULC(m,a,b) \
+    do{ (m).r = (a).r*(b).r + (a).i*(b).i;\
+        (m).i = (a).i*(b).r - (a).r*(b).i; }while(0)
 #   define C_FIXDIV(c,div) /* NOOP */
 #   define C_MULBYSCALAR( c, s ) \
     do{ (c).r *= (s);\

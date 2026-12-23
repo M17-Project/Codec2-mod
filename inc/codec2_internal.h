@@ -9,14 +9,17 @@
 #include <stdint.h>
 #include <math.h>
 
+#include "exactf.h"
 #include "kiss_fft.h"
 #include "kiss_fftr.h"
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+#define C2_PI DBL(3.14159265358979323846) /* not M_PI, see DBL() */
 
-#define TWO_PI (2.0f * M_PI)
+#define TWO_PI (2.0f * C2_PI)
+
+/* pi as the reference encoder has it. Its last digits decide some rounding cases */
+#define REF_PI DBL(3.141592654)
+#define REF_TWO_PI DBL(6.283185307)
 
 #ifndef POW10F
 #define POW10F(x) powf(10.0f, (x))
@@ -25,13 +28,14 @@
 #define BYTES_PER_FRAME 8
 #define SAMPLES_PER_FRAME (2 * N_SAMP)
 
-#define N_S 0.01
+#define N_S DBL(0.01)
 #define MAX_AMP 80
 
 #define FFT_ENC 512
 #define FFT_DEC 512
+#ifndef V_THRESH
 #define V_THRESH 6.0
-#define V_THRESH_LIN (powf(10.0f, V_THRESH * 0.1f))
+#endif
 #define LPC_ORD 10
 
 #define P_MAX_S 0.0200f
@@ -41,21 +45,21 @@
 #define M_PITCH 320
 #define P_MIN 20
 #define P_MAX 160
-#define W0_MIN ((2.0 * M_PI) / 160.0)
-#define W0_MAX ((2.0 * M_PI) / 20.0)
+#define W0_MIN ((2.0 * C2_PI) / 160.0)
+#define W0_MAX ((2.0 * C2_PI) / 20.0)
 #define NW 279
 #define TW 40
 
 #define PMAX_M 320
-#define COEFF 0.95
+#define COEFF DBL(0.95)
 #define PE_FFT_SIZE 512
 #define DEC 5
 #define NDEC (M_PITCH / DEC)
-#define T 0.1
-#define CNLP 0.3
+#define T DBL(0.1)
+#ifndef CNLP
+#define CNLP DBL(0.3)
+#endif
 #define NLP_NTAP 48
-#define NLP_NPHASE DEC
-#define NLP_TAPS_PP ((NLP_NTAP + DEC - 1) / DEC)
 
 #define WO_BITS 7
 #define WO_LEVELS (1 << WO_BITS)
@@ -65,14 +69,30 @@
 #define E_MAX_DB 40.0
 #define LSPD_SCALAR_INDEXES 10
 
+#ifndef LPCPF_GAMMA
 #define LPCPF_GAMMA 0.5
-#define LPCPF_BETA 0.2
+#endif
+#ifndef LPCPF_BETA
+#define LPCPF_BETA DBL(0.2)
+#endif
+/* power gain below 1 kHz, after the postfilter */
+#ifndef LPC_BASS_BOOST
+#define LPC_BASS_BOOST 1.96f
+#endif
+/* amplitude gain of the first harmonic when f0 < 150 Hz */
+#ifndef LPC_A1_GAIN
+#define LPC_A1_GAIN 0.032f
+#endif
 #define LPCPF_TWO_BETA (2.0 * LPCPF_BETA)
-#define LSP_DELTA1 0.01
+#define LSP_DELTA1 DBL(0.01)
+#ifndef BG_THRESH
 #define BG_THRESH 40.0
-#define BG_BETA 0.1
+#endif
+#define BG_BETA DBL(0.1)
+#ifndef BG_MARGIN
 #define BG_MARGIN 6.0
-#define LPC_ENERGY_FLOOR 1e-6f
+#endif
+#define LPC_ENERGY_FLOOR 0.0f /* the reference only traps e == 0 */
 
 #define FFT_R (TWO_PI / FFT_ENC)
 #define FFT_1_R (FFT_ENC / TWO_PI)
@@ -80,7 +100,11 @@
 #define CODEC2_RAND_MAX 32767
 
 #define FFT_FWD_MEM_BYTES 4360
+#if C2M_FFT_TABLES_IN_FLASH
+#define FFTR_MEM_BYTES 2344
+#else
 #define FFTR_MEM_BYTES 5408
+#endif
 
 /* asserts */
 /* this is the exact Codec2 3200 bps configuration */
@@ -120,7 +144,7 @@ typedef struct nlp_t
     float sq_fir[NDEC];
     float mem_x, mem_y;
     kiss_fftr_cfg fftr_cfg;
-    float fftr_buff[PE_FFT_SIZE];
+    float fftr_buff[NDEC];
     complex_t Fw[PE_FFT_SIZE / 2 + 1];
 } nlp_t;
 

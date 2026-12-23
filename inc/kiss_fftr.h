@@ -34,6 +34,9 @@ kiss_fftr_cfg KISS_FFT_API kiss_fftr_alloc(int nfft,int inverse_fft,void * mem, 
 */
 
 
+/* kiss_fftr() for input that is zero from index nonzero (even) on. Those samples are not read */
+void KISS_FFT_API kiss_fftr_head(kiss_fftr_cfg cfg,const kiss_fft_scalar *timedata,int nonzero,kiss_fft_cpx *freqdata);
+
 void KISS_FFT_API kiss_fftr(kiss_fftr_cfg cfg,const kiss_fft_scalar *timedata,kiss_fft_cpx *freqdata);
 /*
  input timedata has nfft scalar points

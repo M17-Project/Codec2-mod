@@ -1,5 +1,6 @@
 #include "codec2_internal.h"
 #include "interp.h"
+#include "exactf.h"
 #include <math.h>
 
 void interp_Wo(
@@ -26,10 +27,10 @@ void interp_Wo(
     }
     else
     {
-        interp->Wo = W0_MIN;
+        interp->Wo = (float)W0_MIN;
     }
 
-    interp->L = M_PI / interp->Wo;
+    interp->L = DIVINTF(C2_PI, interp->Wo);
 }
 
 float interp_energy(

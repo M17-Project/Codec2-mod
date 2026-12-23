@@ -5,7 +5,6 @@
 #include <math.h>
 
 float fast_atan2f(float y, float x);
-float fast_acosf(float x);
 float fast_cosf(float x);
 
 #if defined(HAVE_SINCOSF)
@@ -48,7 +47,7 @@ static inline float fast_powf_pos(float x, float y)
 	float f = t - fl;
 	float p = 0.999999896f + f * (0.6931546159f + f * (0.2401407868f + f * (0.05586325839f + f * (0.008946224944f + f * 0.001895108641f))));
 	v.f = p;
-	v.u += (uint32_t)((int32_t)fl << 23);
+	v.u += (uint32_t)(int32_t)fl << 23;
 	return v.f;
 }
 

@@ -1,5 +1,6 @@
 #include "codec2_internal.h"
 #include "quantise.h"
+#include "exactf.h"
 
 static inline unsigned int binary_to_gray(unsigned int x)
 {
@@ -77,7 +78,7 @@ int encode_Wo(float Wo, uint8_t bits)
 {
 	int Wo_levels = 1 << bits;
 
-	float norm = (Wo - W0_MIN) / (W0_MAX - W0_MIN);
+	float norm = (Wo - (float)(REF_TWO_PI / P_MAX)) / ((float)(REF_TWO_PI / P_MIN) - (float)(REF_TWO_PI / P_MAX));
 	int index = (int)(Wo_levels * norm + 0.5f);
 
 	if (index < 0)
@@ -90,14 +91,14 @@ int encode_Wo(float Wo, uint8_t bits)
 
 float decode_Wo(int index, int bits)
 {
-	int Wo_levels = 1 << bits;
-	float step = (W0_MAX - W0_MIN) / Wo_levels;
+	(void)bits; /* always WO_BITS */
+	const float step = (float)((W0_MAX - W0_MIN) / WO_LEVELS);
 
 	// note: the return value should be
 	// `W0_MIN + step * (index + 0.5f)`
 	// to achieve symmetry with the encoder,
 	// but for some reason, it lowers ViSQOL MOS slightly
-	return W0_MIN + step * index;
+	return MULADDF(step * index, 1.0f, W0_MIN);
 }
 
 int encode_energy(float e, int bits)
@@ -122,24 +123,23 @@ int encode_energy(float e, int bits)
 float decode_energy(int index, int bits)
 {
 	const int e_levels = 1 << bits;
-	const float step = (E_MAX_DB - E_MIN_DB) / e_levels;
+	const float step = (float)(E_MAX_DB - E_MIN_DB) / e_levels;
 
 	// note: just like decode_Wo() above
 	// (index + 0.5f) would assure symmetry with the encoder
 	// but for some reason it breaks MOS
-	float e_db = E_MIN_DB + step * index;
+	float e_db = (float)E_MIN_DB + step * index;
 	return POW10F(e_db / 10.0f);
 }
 
 void encode_lspds_scalar(int *indexes, const float *lsp)
 {
-	static const float k = 4000.0f / M_PI;
 	int last_q_hz = 0;
 
 	for (int i = 0; i < LPC_ORD; i++)
 	{
 		const uint16_t *cb = delta_lsp_cb[i];
-		float lsp_hz = k * lsp[i];
+		float lsp_hz = MULF(lsp[i], 4000.0 / REF_PI);
 		float target = (i == 0) ? lsp_hz : (lsp_hz - (float)last_q_hz);
 
 		// given the Poisson-like probability density function of the LSF indices
@@ -173,11 +173,11 @@ void encode_lspds_scalar(int *indexes, const float *lsp)
 					hi = mid;
 			}
 
-			float e_lo = fabsf((float)cb[lo] - target);
-			float e_hi = fabsf((float)cb[hi] - target);
+			float e_lo = (float)cb[lo] - target;
+			float e_hi = (float)cb[hi] - target;
 
 			/* lower index wins ties */
-			best_j = (e_lo <= e_hi) ? lo : hi;
+			best_j = (e_lo * e_lo <= e_hi * e_hi) ? lo : hi;
 		}
 
 		indexes[i] = best_j;
@@ -192,7 +192,7 @@ void encode_lspds_scalar(int *indexes, const float *lsp)
 void decode_lspds_scalar(float *lsp_, const int *indexes)
 {
 	int lsp_hz = 0;
-	static const float k = M_PI / 4000.0f;
+	static const float k = C2_PI / 4000.0f;
 
 	for (int i = 0; i < LPC_ORD; i++)
 	{

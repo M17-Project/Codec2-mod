@@ -1,6 +1,7 @@
 #include "codec2_internal.h"
 #include "synthesis.h"
 #include "util.h"
+#include "exactf.h"
 #include <string.h>
 #include <math.h>
 
@@ -36,19 +37,19 @@ static void sample_phase(
 	const complex_t *restrict A /* LPC analysis filter in freq domain */
 )
 {
-	const float k = model->Wo / FFT_R; // pre-compute
+	const float k = MULF(model->Wo, FFT_1_R); // pre-compute
 
 	/* Sample phase at harmonics */
 	for (int m = 1; m <= model->L; m++)
 	{
-		int b = (int)(m * k + 0.5);
+		int b = (int)(m * k + 0.5f);
 
 		// clamp b
 		if (b >= FFT_ENC / 2)
 			b = FFT_ENC / 2 - 1;
 
 		/* synth filter 1/A is opposite phase to analysis filter */
-		// H[m] = cconj(A[b]);
+		// H[m] = cconj(A[b])
 		H[m].r = A[b].r;
 		H[m].i = -A[b].i;
 	}
@@ -71,10 +72,10 @@ static void phase_synth_zero_order(
 	   I found that using just this frame's Wo improved quality for UV
 	   sounds compared to interpolating two frames Wo like this:
 
-	   ex_phase[0] += (*prev_Wo+model->Wo)*N_SAMP/2;
+	   ex_phase[0] += (*prev_Wo+model->Wo)*N_SAMP/2
 	*/
 	ex_phase[0] += (model->Wo) * N_SAMP;
-	ex_phase[0] -= TWO_PI * floorf(ex_phase[0] / TWO_PI + 0.5);
+	ex_phase[0] = MULADDF(ex_phase[0], -floorf(MULADDF(0.5f, ex_phase[0], 1.0 / TWO_PI)), TWO_PI);
 	float phi0 = ex_phase[0];
 
 	static const float k = TWO_PI / CODEC2_RAND_MAX;
@@ -98,26 +99,26 @@ static void postfilter(codec2_decoder_t *restrict c2, model_t *restrict model, f
 	static const float k = TWO_PI / CODEC2_RAND_MAX;
 
 	/* determine average energy across spectrum */
-	float e = 1e-12;
+	float e = 1e-12f;
 	for (int m = 1; m <= model->L; m++)
 		e += model->A[m] * model->A[m];
 
-	e = 10.0 * log10f(e / model->L);
+	e = 10.0f * log10f(e / model->L);
 
 	/* If beneath threshold, update bg estimate.  The idea
 	   of the threshold is to prevent updating during high level
 	   speech. */
 	if (!model->voiced)
 	{
-		if (e < BG_THRESH)
-			*bg_est = *bg_est * (1.0 - BG_BETA) + e * BG_BETA;
+		if (e < (float)BG_THRESH)
+			*bg_est = DOT2F(*bg_est, 1.0 - BG_BETA, e, BG_BETA);
 	}
 	else
 	{
 		/* now mess with phases during voiced frames to make any harmonics
 		   less then our background estimate unvoiced. */
 
-		float thresh = POW10F((*bg_est + BG_MARGIN) / 20.0f);
+		float thresh = POW10F(exactf_adddiv(*bg_est, (float)BG_MARGIN, 20.0f));
 
 		for (int m = 1; m <= model->L; m++)
 		{
@@ -176,17 +177,17 @@ static void synthesise(
 	{
 		/* Update memories */
 		memmove(Sn_, &Sn_[N_SAMP], (N_SAMP - 1) * sizeof(float));
-		Sn_[N_SAMP - 1] = 0.0;
+		Sn_[N_SAMP - 1] = 0.0f;
 	}
 
 	memset(Sw_, 0, (FFT_DEC / 2 + 1) * sizeof(complex_t)); // original Sw_ size was this
 
 	/* Now set up frequency domain synthesised speech */
-	const float Wo_bin = model->Wo * FFT_1_R;
+	const float Wo_bin = MULF(model->Wo, FFT_1_R);
 
 	for (int l = 1; l <= model->L; l++)
 	{
-		int b = (int)(l * Wo_bin + 0.5); // FFT_DEC == FFT_ENC
+		int b = (int)(l * Wo_bin + 0.5f); // FFT_DEC == FFT_ENC
 		if (b > ((FFT_DEC / 2) - 1))
 		{
 			b = (FFT_DEC / 2) - 1;

@@ -8,15 +8,27 @@
 
 #include "../inc/kiss_fftr.h"
 #include "../inc/_kiss_fft_guts.h"
+#include "../inc/exactf.h"
+#include "tables.h"
 
 struct kiss_fftr_state{
     kiss_fft_cfg substate;
     kiss_fft_cpx * tmpbuf;
+#if !C2M_FFT_TABLES_IN_FLASH
     kiss_fft_cpx * super_twiddles;
+#endif
 #ifdef USE_SIMD
     void * pad;
 #endif
 };
+
+#if !C2M_COMPUTE_TABLES
+/* exp(-pi j ((i + 1) / 256 + 0.5)) for the 512-point real FFT */
+static inline const kiss_fft_cpx *fftr_twiddle(int i)
+{
+    return (i & 1) ? &fft_twiddles[64 + (i + 1) / 2] : &fftr_twiddles[i / 2];
+}
+#endif
 
 kiss_fftr_cfg kiss_fftr_alloc(int nfft,int inverse_fft,void * mem,size_t * lenmem)
 {
@@ -31,8 +43,14 @@ kiss_fftr_cfg kiss_fftr_alloc(int nfft,int inverse_fft,void * mem,size_t * lenme
     }
     nfft >>= 1;
 
+#if C2M_FFT_TABLES_IN_FLASH
+    if (nfft != 256)
+        return NULL;
+#endif
+
     kiss_fft_alloc (nfft, inverse_fft, NULL, &subsize);
-    memneeded = sizeof(struct kiss_fftr_state) + subsize + sizeof(kiss_fft_cpx) * ( nfft * 3 / 2);
+    memneeded = sizeof(struct kiss_fftr_state) + subsize
+        + sizeof(kiss_fft_cpx) * (C2M_FFT_TABLES_IN_FLASH ? nfft : nfft * 3 / 2);
 
     if (lenmem == NULL) {
         st = (kiss_fftr_cfg) KISS_FFT_MALLOC (memneeded);
@@ -46,20 +64,35 @@ kiss_fftr_cfg kiss_fftr_alloc(int nfft,int inverse_fft,void * mem,size_t * lenme
 
     st->substate = (kiss_fft_cfg) (st + 1); /*just beyond kiss_fftr_state struct */
     st->tmpbuf = (kiss_fft_cpx *) (((char *) st->substate) + subsize);
-    st->super_twiddles = st->tmpbuf + nfft;
     kiss_fft_alloc(nfft, inverse_fft, st->substate, &subsize);
 
+#if !C2M_FFT_TABLES_IN_FLASH
+    st->super_twiddles = st->tmpbuf + nfft;
     for (int i = 0; i < nfft/2; ++i) {
+#if !C2M_COMPUTE_TABLES
+        if (nfft == 256) {
+            const kiss_fft_cpx *t = fftr_twiddle(i);
+            st->super_twiddles[i].r = t->r;
+            st->super_twiddles[i].i = inverse_fft ? -t->i : t->i;
+            continue;
+        }
+#endif
         float phase =
-            -3.14159265358979323846264338327 * ((float) (i+1) / nfft + .5);
+            MULF((float) (i+1) / nfft + 0.5f, -DBL(3.14159265358979323846264338327));
         if (inverse_fft)
             phase *= -1;
         kf_cexp (st->super_twiddles+i,phase);
     }
+#endif
     return st;
 }
 
 void kiss_fftr(kiss_fftr_cfg st,const kiss_fft_scalar *timedata,kiss_fft_cpx *freqdata)
+{
+    kiss_fftr_head(st, timedata, 2 * st->substate->nfft, freqdata);
+}
+
+void kiss_fftr_head(kiss_fftr_cfg st,const kiss_fft_scalar *timedata,int nonzero,kiss_fft_cpx *freqdata)
 {
     /* input buffer timedata is stored row-wise */
     int ncfft;
@@ -73,7 +106,7 @@ void kiss_fftr(kiss_fftr_cfg st,const kiss_fft_scalar *timedata,kiss_fft_cpx *fr
     ncfft = st->substate->nfft;
 
     /*perform the parallel fft of two real signals packed in real,imag*/
-    kiss_fft( st->substate , (const kiss_fft_cpx*)timedata, st->tmpbuf );
+    kiss_fft_head( st->substate , (const kiss_fft_cpx*)timedata, st->tmpbuf, (nonzero + 1) / 2 );
     /* The real part of the DC element of the frequency spectrum in st->tmpbuf
      * contains the sum of the even-numbered elements of the input time sequence
      * The imag part is the sum of the odd-numbered elements
@@ -106,7 +139,11 @@ void kiss_fftr(kiss_fftr_cfg st,const kiss_fft_scalar *timedata,kiss_fft_cpx *fr
 
         C_ADD( f1k, fpk , fpnk );
         C_SUB( f2k, fpk , fpnk );
+#if C2M_FFT_TABLES_IN_FLASH
+        C_MUL( tw , f2k , *fftr_twiddle(k-1));
+#else
         C_MUL( tw , f2k , st->super_twiddles[k-1]);
+#endif
 
         freqdata[k].r = HALF_OF(f1k.r + tw.r);
         freqdata[k].i = HALF_OF(f1k.i + tw.i);
@@ -141,7 +178,11 @@ void kiss_fftri(kiss_fftr_cfg st,const kiss_fft_cpx *freqdata,kiss_fft_scalar *t
 
         C_ADD (fek, fk, fnkc);
         C_SUB (tmp, fk, fnkc);
+#if C2M_FFT_TABLES_IN_FLASH
+        C_MULC(fok, tmp, *fftr_twiddle(k-1));
+#else
         C_MUL (fok, tmp, st->super_twiddles[k-1]);
+#endif
         C_ADD (st->tmpbuf[k],     fek, fok);
         C_SUB (st->tmpbuf[ncfft - k], fek, fok);
 #ifdef USE_SIMD

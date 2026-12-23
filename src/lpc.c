@@ -1,24 +1,25 @@
 #include "codec2_internal.h"
 #include "util.h"
 #include "lpc.h"
+#include "exactf.h"
 
 /* non-zero span of the analysis window w[] */
 #define W_START (M_PITCH / 2 - NW / 2)
 #define W_END (W_START + NW)
 
-/* ~15Hz bandwidth expansion */
+/* ~15Hz bandwidth expansion: powf(0.994, i), exact bits */
 const float bw_gamma[LPC_ORD + 1] = {
-    1.000000000000000,
-    0.994000000000000,
-    0.988036000000000,
-    0.982107784000000,
-    0.976215137296000,
-    0.970357846472224,
-    0.964535699393391,
-    0.958748485197030,
-    0.952995994285848,
-    0.947278018320133,
-    0.941594350210212};
+    0x1p+0f,
+    0x1.fced92p-1f,
+    0x1.f9dfdcp-1f,
+    0x1.f6d6d6p-1f,
+    0x1.f3d27ap-1f,
+    0x1.f0d2c2p-1f,
+    0x1.edd7a2p-1f,
+    0x1.eae118p-1f,
+    0x1.e7ef1cp-1f,
+    0x1.e501a4p-1f,
+    0x1.e218aep-1f};
 
 static void autocorrelate(
     const float *restrict Sn, /* frame of Nsam windowed speech samples */
@@ -161,7 +162,7 @@ static int lpc_to_lsp(
                and poly(xl) set interval between xm and xr else set
                interval between xl and xr and repeat till root is located
                within the specified limits  */
-            if ((psumr <= 0.0f && psuml >= 0.0f) || (psumr >= 0.0f && psuml <= 0.0f)) // avoid one float multiplication
+            if (psumr * psuml < 0.0f || psumr == 0.0f)
             {
                 roots++;
 
@@ -206,7 +207,7 @@ static int lpc_to_lsp(
     /* convert from x domain to radians */
     for (int i = 0; i < LPC_ORD; i++)
     {
-        freq[i] = fast_acosf(freq[i]);
+        freq[i] = acosf(freq[i]);
     }
 
     return (roots);
@@ -255,7 +256,7 @@ void lsp_to_lpc(
         xout1 = xin1 + *(n4 + 1);
         xout2 = xin2 - *(n4 + 2);
 
-        ak[j] = (xout1 + xout2) * 0.5;
+        ak[j] = (xout1 + xout2) * 0.5f;
 
         *(n4 + 1) = xin1;
         *(n4 + 2) = xin2;
@@ -275,13 +276,13 @@ void aks_to_mag2(codec2_decoder_t *c2,
     int am, bm; /* limits of current band */
 
     /* FFT of A(z) */
-    float *a = (float *)c2->fft_buffer;
-    memset(a, 0, FFT_ENC * sizeof(float));
+    float a[LPC_ORD + 2];
 
     for (int i = 0; i <= LPC_ORD; i++)
         a[i] = ak[i];
+    a[LPC_ORD + 1] = 0.0f;
 
-    kiss_fftr(c2->fftr_fwd_cfg, a, Aw);
+    kiss_fftr_head(c2->fftr_fwd_cfg, a, LPC_ORD + 2, Aw);
 
     for (int i = 0; i < FFT_ENC / 2; i++)
     {
@@ -289,20 +290,16 @@ void aks_to_mag2(codec2_decoder_t *c2,
     }
 
     /* build ak_gamma */
-    float *ag = (float *)c2->fft_buffer;
-    memset(ag, 0, FFT_ENC * sizeof(float));
-
-    float g = LPCPF_GAMMA;
-    ag[0] = ak[0];
+    float g = (float)LPCPF_GAMMA;
     for (int i = 1; i <= LPC_ORD; i++)
     {
-        ag[i] = ak[i] * g;
-        g *= LPCPF_GAMMA;
+        a[i] = ak[i] * g;
+        g *= (float)LPCPF_GAMMA;
     }
 
     /* FFT of A_gamma */
     complex_t *Awg = c2->fft_buffer; /* reuse FFT scratch */
-    kiss_fftr(c2->fftr_fwd_cfg, ag, Awg);
+    kiss_fftr_head(c2->fftr_fwd_cfg, a, LPC_ORD + 2, Awg);
 
     /* reuse Awg storage for A2g */
     float *A2g = (float *)Awg;
@@ -329,15 +326,15 @@ void aks_to_mag2(codec2_decoder_t *c2,
 
     /* boost low frequencies a bit (< 1000 Hz) */
     for (int i = 0; i < FFT_ENC / 2 * 1000 / (SAMP_RATE / 2); i++)
-        Pw[i] *= 1.96f;
+        Pw[i] *= LPC_BASS_BOOST;
 
     float gain = E * e_before / e_after;
 
     /* Determine magnitudes */
     for (int m = 1; m <= model->L; m++)
     {
-        am = (int)((m - 0.5f) * model->Wo / FFT_R + 0.5f);
-        bm = (int)((m + 0.5f) * model->Wo / FFT_R + 0.5f);
+        am = MULROUNDF((m - 0.5f) * model->Wo, FFT_1_R);
+        bm = MULROUNDF((m + 0.5f) * model->Wo, FFT_1_R);
         if (bm > FFT_ENC / 2)
             bm = FFT_ENC / 2;
 
@@ -353,9 +350,9 @@ void aks_to_mag2(codec2_decoder_t *c2,
    This helps improve low pitch males after LPC modelling. */
 void apply_lpc_correction(model_t *model)
 {
-    if (model->Wo < (M_PI * 150.0f / 4000.0f))
+    if (model->Wo < CEILF_C(C2_PI * 150.0f / 4000.0f))
     {
-        model->A[1] *= 0.032f;
+        model->A[1] *= LPC_A1_GAIN;
     }
 }
 
@@ -384,10 +381,10 @@ float speech_to_uq_lsps(
     }
 
     /* trap 0 energy case as LPC analysis will fail */
-    if (e < LPC_ENERGY_FLOOR)
+    if (e <= LPC_ENERGY_FLOOR)
     {
         for (int i = 0; i < LPC_ORD; i++)
-            lsp[i] = (M_PI / LPC_ORD) * (float)i;
+            lsp[i] = MULF((float)i, REF_PI / LPC_ORD);
 
         memset(ak, 0, (LPC_ORD + 1) * sizeof(float));
         ak[0] = 1.0f;
@@ -416,7 +413,7 @@ float speech_to_uq_lsps(
     {
         /* if root finding fails use some benign LSP values instead */
         for (int i = 0; i < LPC_ORD; i++)
-            lsp[i] = (M_PI / LPC_ORD) * (float)i;
+            lsp[i] = MULF((float)i, REF_PI / LPC_ORD);
     }
 
     *energy = E;
