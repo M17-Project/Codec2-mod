@@ -1,54 +1,49 @@
 #ifndef CODEC2_MOD_UTIL_H
 #define CODEC2_MOD_UTIL_H
 
-#include <stdint.h>
-#include <math.h>
+#include "fixed.h"
+#include "tables.h"
 
-float fast_atan2f(float y, float x);
-float fast_cosf(float x);
+int32_t fixed_log2(uint64_t x);
+uint32_t fixed_exp2(int32_t x, int q);
+int32_t lsp_cos(int k);
+uint32_t fixed_atan2(int32_t y, int32_t x);
 
-#if defined(HAVE_SINCOSF)
-#define codec2_sincosf(x, s, c) sincosf((x), (s), (c))
-#else
-static inline void codec2_sincosf(float x, float *s, float *c)
+/* log2(x) in Q16 for x > 0, the error is below 5e-5 */
+static inline int32_t fixed_log2_inline(uint64_t x)
 {
-    *s = sinf(x);
-    *c = cosf(x);
+    int lz = clz64(x);
+    uint32_t m = (uint32_t)((x << lz) >> 32); /* 1.0 is 2^31 */
+    uint32_t j = (m >> 25) & 63;
+    int32_t frac = (int32_t)((m >> 9) & 0xFFFF);
+    int32_t a = c2m_log2[j];
+
+    return (63 - lz) * 65536 + a + (((c2m_log2[j + 1] - a) * frac) >> 16);
 }
-#endif
 
-static inline int ceilf_fast(float x)
+/* 2^(x + q) for x in Q16, rounded and saturated */
+static inline uint32_t fixed_exp2_inline(int32_t x, int q)
 {
-    int i = (int)x;
-    return i + (i < x);
+    int s = 30 - q - (x >> 16);
+    uint32_t j = ((uint32_t)x >> 10) & 63;
+    uint32_t a = c2m_exp2[j];
+    uint32_t m = a + (((c2m_exp2[j + 1] - a) >> 5) * ((uint32_t)x & 1023) >> 5); /* Q30, 1 to 2 */
+
+    if (s > 31)
+        return 0;
+    if (s > 0)
+        return (m + (1u << (s - 1))) >> s;
+    if (s == 0)
+        return m;
+    if (s == -1)
+        return m << 1;
+    return UINT32_MAX;
 }
 
 static inline int codec2_rand(uint32_t *prng_state)
 {
 	*prng_state = *prng_state * 1103515245U + 12345U;
 	return ((unsigned)(*prng_state >> 16) & 0x7FFF);
-}
-
-/* x^y for x > 0 and |y*log2(x)| < 126
-   ~2e-5 relative error, no libm calls, only mul/add + int operations */
-static inline float fast_powf_pos(float x, float y)
-{
-	union { float f; uint32_t u; } v = {x};
-
-	/* log2(x) = exponent + log2(1 + mantissa) */
-	float e = (float)((int)(v.u >> 23) - 127);
-	v.u = (v.u & 0x007FFFFFu) | 0x3F800000u;
-	float m = v.f - 1.0f;
-	float l2 = e + m * (1.441879776f + m * (-0.708863876f + m * (0.4152409602f + m * (-0.193510391f + m * 0.04526550458f))));
-
-	/* 2^t = 2^floor(t) * 2^frac(t) */
-	float t = y * l2;
-	float fl = floorf(t);
-	float f = t - fl;
-	float p = 0.999999896f + f * (0.6931546159f + f * (0.2401407868f + f * (0.05586325839f + f * (0.008946224944f + f * 0.001895108641f))));
-	v.f = p;
-	v.u += (uint32_t)(int32_t)fl << 23;
-	return v.f;
 }
 
 #endif /* CODEC2_MOD_UTIL_H */

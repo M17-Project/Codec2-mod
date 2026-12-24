@@ -6,7 +6,7 @@
 #include "lpc.h"
 #include "interp.h"
 #include "quantise.h"
-#include "exactf.h"
+#include "util.h"
 
 void codec2_init(codec2_t *c2)
 {
@@ -17,18 +17,9 @@ void codec2_init(codec2_t *c2)
 void codec2_encoder_init(codec2_encoder_t *c2)
 {
 	for (int i = 0; i < M_PITCH; i++)
-		c2->Sn[i] = 1.0f;
+		c2->Sn[i] = 1;
 
-	size_t mem;
-
-	mem = sizeof(c2->fftr_fwd_mem);
-	c2->fftr_fwd_cfg = kiss_fftr_alloc(FFT_ENC, 0, c2->fftr_fwd_mem, &mem);
-
-	c2->nlp.fftr_cfg = c2->fftr_fwd_cfg;
-
-	analysis_init(c2);
-
-	c2->prev_f0_enc = 1.0f / P_MAX_S;
+	c2->prev_f0_bin = 16; /* 50 Hz */
 
 	nlp_init(&c2->nlp);
 }
@@ -39,38 +30,24 @@ void codec2_decoder_init(codec2_decoder_t *c2)
 
 	memset(c2->Sn_, 0, sizeof(c2->Sn_));
 
-	size_t mem;
+	c2->bg_est = 0;
+	c2->ex_phase = 0;
 
-	mem = sizeof(c2->fftr_fwd_mem);
-	c2->fftr_fwd_cfg = kiss_fftr_alloc(FFT_ENC, 0, c2->fftr_fwd_mem, &mem);
-
-	mem = sizeof(c2->fftr_inv_mem);
-	c2->fftr_inv_cfg = kiss_fftr_alloc(FFT_DEC, 1, c2->fftr_inv_mem, &mem);
-
-	synthesis_init(c2);
-
-	c2->bg_est = 0.0;
-	c2->ex_phase = 0.0;
-
-	for (int l = 1; l <= MAX_AMP; l++)
-		c2->prev_model_dec.A[l] = 0.0;
-
-	c2->prev_model_dec.Wo = TWO_PI / P_MAX;
-	c2->prev_model_dec.L = DIVINTF(C2_PI, c2->prev_model_dec.Wo);
+	c2->prev_model_dec.Wo = W0_MIN;
+	c2->prev_model_dec.L = PI_Q24 / c2->prev_model_dec.Wo;
 	c2->prev_model_dec.voiced = 0;
 
 	for (int i = 0; i < LPC_ORD; i++)
-		c2->prev_lsps_dec[i] = MULF((float)i, C2_PI / (LPC_ORD + 1));
+		c2->prev_lsps_dec[i] = i * 320 / (LPC_ORD + 1);
 
-	c2->prev_e_dec = 1;
+	c2->prev_e_dec = 0;
 }
 
 void codec2_encode(codec2_encoder_t *c2, uint8_t *bits, const int16_t *speech)
 {
 	model_t model = {0};
-	float ak[LPC_ORD + 1];
-	float lsps[LPC_ORD];
-	float e;
+	int32_t lsps[LPC_ORD];
+	int32_t e;
 	int Wo_index, e_index;
 	int lspd_indexes[LPC_ORD];
 	unsigned int nbit = 0;
@@ -87,7 +64,7 @@ void codec2_encode(codec2_encoder_t *c2, uint8_t *bits, const int16_t *speech)
 	Wo_index = encode_Wo(model.Wo, WO_BITS);
 	pack(bits, &nbit, Wo_index, WO_BITS);
 
-	speech_to_uq_lsps(c2, lsps, ak, &e, c2->Sn, c2->w);
+	speech_to_uq_lsps(c2, lsps, &e);
 	e_index = encode_energy(e, E_BITS);
 
 	pack(bits, &nbit, e_index, E_BITS);
@@ -103,12 +80,11 @@ void codec2_decode(codec2_decoder_t *c2, int16_t *speech, const uint8_t *bits)
 {
 	model_t model[2] = {0};
 	int lspd_indexes[LPC_ORD];
-	float lsps[2][LPC_ORD];
+	int lsps[2][LPC_ORD];
 	int Wo_index, e_index;
-	float e[2];
-	float ak[2][LPC_ORD + 1];
-	complex_t Aw[FFT_ENC / 2 + 1]; /* real FFT output: bins 0..FFT_ENC/2 */
-	float A2[FFT_ENC / 2];
+	int32_t e[2];
+	int32_t ak[LPC_ORD + 1];
+	int32_t A[MAX_AMP + 1]; /* amplitudes of the harmonics */
 
 	/* unpack bits from channel ------------------------------------*/
 	unsigned int nbit = 0;
@@ -119,7 +95,7 @@ void codec2_decode(codec2_decoder_t *c2, int16_t *speech, const uint8_t *bits)
 
 	Wo_index = unpack(bits, &nbit, WO_BITS);
 	model[1].Wo = decode_Wo(Wo_index, WO_BITS);
-	model[1].L = DIVINTF(C2_PI, model[1].Wo);
+	model[1].L = PI_Q24 / model[1].Wo;
 
 	e_index = unpack(bits, &nbit, E_BITS);
 	e[1] = decode_energy(e_index, E_BITS);
@@ -142,10 +118,10 @@ void codec2_decode(codec2_decoder_t *c2, int16_t *speech, const uint8_t *bits)
 
 	for (int i = 0; i < 2; i++)
 	{
-		lsp_to_lpc(&lsps[i][0], &ak[i][0]);
-		aks_to_mag2(c2, &ak[i][0], &model[i], e[i], Aw, A2);
-		apply_lpc_correction(&model[i]);
-		synthesise_one_frame(c2, &speech[N_SAMP * i], &model[i], Aw, 1.0f);
+		lsp_to_lpc(&lsps[i][0], ak);
+		aks_to_mag2(c2, ak, &model[i], e[i], A);
+		apply_lpc_correction(&model[i], A);
+		synthesise_one_frame(c2, &speech[N_SAMP * i], &model[i], A);
 	}
 
 	/* update memories for next frame ----------------------------*/

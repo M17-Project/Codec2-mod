@@ -1,47 +1,59 @@
-#include "codec2_internal.h"
+#include "fixed.h"
+#include "tables.h"
 #include "util.h"
-#include "exactf.h"
 
-/* faster than atan2f(), but approximate (good enough) */
-float fast_atan2f(float y, float x)
+int32_t fixed_log2(uint64_t x)
 {
-	static const float ONEQTR_PI = C2_PI * 0.25f;
-	static const float THRQTR_PI = C2_PI * 0.75f;
-
-	float r, angle;
-	float abs_y = fabsf(y) + 1e-12f;
-
-	if (x < 0.0f)
-	{
-		r = (x + abs_y) / (abs_y - x);
-		angle = THRQTR_PI;
-	}
-	else
-	{
-		r = (x - abs_y) / (x + abs_y);
-		angle = ONEQTR_PI;
-	}
-	angle += (0.1963f * r * r - 0.9817f) * r;
-	return (y < 0.0f) ? -angle : angle;
+    return fixed_log2_inline(x);
 }
 
-/* Note: the domain is restricted to [0, pi] */
-/* this is enough for LSP space and avoids all the cosf() overhead */
-float fast_cosf(float x)
+uint32_t fixed_exp2(int32_t x, int q)
 {
-	static const float PI_2 = C2_PI / 2.0f;
-	float sign = 1.0f;
+    return fixed_exp2_inline(x, q);
+}
 
-	/* Fold to [0, pi/2] */
-	if (x > PI_2)
-	{				  /* pi/2 */
-		x = SUBFROMF(C2_PI, x); /* pi - x */
-		sign = -1.0f;
-	}
+/* cos(pi * k / 320) in Q30, k is a frequency in steps of 12.5 Hz */
+int32_t lsp_cos(int k)
+{
+    k %= 640;
+    if (k > 320)
+        k = 640 - k;
 
-	/* Even polynomial Horner evaluation */
-	float x2 = x * x;
-	float p = (((2.323747198784698e-5f * x2 - 0.001385741491153336f) * x2 + 0.04166409053859771f) * x2 - 0.4999992686979083f) * x2 + 0.999999967262265f;
+    return k > 160 ? -c2m_lsp_cos[320 - k] : c2m_lsp_cos[k];
+}
 
-	return sign * p;
+/* angle of x + jy, 2^32 is a full turn, based on the DM32 decoder by Henri Lavikainen, OH6HL */
+uint32_t fixed_atan2(int32_t y, int32_t x)
+{
+    uint32_t ax = x < 0 ? 0u - (uint32_t)x : (uint32_t)x;
+    uint32_t ay = y < 0 ? 0u - (uint32_t)y : (uint32_t)y;
+
+    if ((ax | ay) == 0)
+        return 0;
+
+    int s = 17 - clz32(ax | ay); /* the larger one gets 15 bits */
+    if (s > 0)
+    {
+        ax >>= s;
+        ay >>= s;
+    }
+    else
+    {
+        ax <<= -s;
+        ay <<= -s;
+    }
+
+    int swap = ay > ax;
+    uint32_t t = swap ? (ax << 16) / ay : (ay << 16) / ax;
+    uint32_t i = t >> 8;
+    uint32_t a = c2m_atan[i];
+
+    if (i < 256)
+        a += ((c2m_atan[i + 1] - a) * (t & 255)) >> 8;
+    if (swap)
+        a = (1u << 30) - a;
+    if (x < 0)
+        a = (1u << 31) - a;
+
+    return y < 0 ? 0u - a : a;
 }

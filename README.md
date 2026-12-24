@@ -1,11 +1,14 @@
 # Codec2-mod
 
-A small, fast implementation of the Codec2 speech codec's 3200 bps mode for microcontrollers, mainly Cortex-M4F.
+A small, fast implementation of the Codec2 speech codec's 3200 bps mode for microcontrollers.
 
-- **Compatible:** produces the same bitstream as the reference Codec2, and works with unmodified Codec2 encoders and decoders
-- **Fast:** encodes 3.7x and decodes 3.3x faster than the reference on an STM32F411
-- **Small:** 24 KiB of flash instead of 167 KiB, and about a third of the RAM when only transmitting or receiving
-- **Embedded-friendly:** no heap use of its own, no double-precision arithmetic, separate encoder and decoder
+This is the **fixed-point** version. It uses no floating-point arithmetic at all, so it runs well on cores without an FPU.
+
+- **Compatible:** the same bitstream format as the reference Codec2, works with unmodified Codec2 encoders and decoders
+- **Integer only:** no `float`, no `double`, no libm
+- **Fast:** about as many instructions on a Cortex-M4 as the floating-point version needs with the FPU
+- **Small:** about 17 KiB of flash, 5.6 KiB of RAM to transmit and 4.5 KiB to receive
+- **Embedded-friendly:** no heap use of its own, separate encoder and decoder
 
 Only the 3200 bps mode is supported. Other Codec2 modes were intentionally left out.
 
@@ -42,98 +45,68 @@ codec2_encode(&c2.encoder, encoded, speech);
 codec2_decode(&c2.decoder, speech, encoded);
 ```
 
-Do not move or copy a state after initialization, because it contains pointers to itself.
-
 In the reference Codec2, `codec2_create(CODEC2_MODE_3200)` allocates one state for both directions, and `codec2_destroy()` frees it.
 Codec2-mod has neither function. The argument order of `codec2_encode()` and `codec2_decode()` is the same.
 
-### Build options
+There are no build options and no special compiler flags are needed. `-mcpu` (or its equivalent) is enough for the compiler to pick the right instructions.
+`-O2` makes it faster than `-Os` for 1.7 KiB more flash, and can be set for the codec's files only.
 
-Two options select where the window and FFT tables come from. On an STM32F411RE:
+## Which version to use
 
-| Option                      | Tables                             | Encoder / decoder state | Encoder / decoder init | Encode / decode, avg | Flash    |
-|-----------------------------|------------------------------------|-------------------------|------------------------|----------------------|----------|
-| (default)                   | read directly from flash           | 14.8 / 10.2 KiB         | 0.90 / 0.08 ms         | 3.88 / 4.40 ms       | 23.9 KiB |
-| `C2M_FFT_TABLES_IN_FLASH=0` | copied from flash into every state | 17.8 / 16.2 KiB         | 1.03 / 0.28 ms         | 3.88 / 4.30 ms       | 25.4 KiB |
-| `C2M_COMPUTE_TABLES=1`      | calculated at init                 | 17.8 / 16.2 KiB         | 2.91 / 2.87 ms         | 3.88 / 4.30 ms       | 21.6 KiB |
+|                    | `main`                                   | `fixed-point`                     |
+|--------------------|------------------------------------------|-----------------------------------|
+| Arithmetic         | single-precision float                   | integer                           |
+| Encoder's output   | practically identical to the reference   | 0.18 % of the bits differ         |
+| Good for           | Cortex-M4F and other cores with an FPU   | any 32-bit core, or the least RAM |
 
-- `C2M_FFT_TABLES_IN_FLASH=0` can help on targets that run from slow flash, such as external flash. The output is the same.
-- `C2M_COMPUTE_TABLES=1` takes the least flash, but the bitstream then depends on the C library's `cosf()` and `sinf()`.
-  With newlib, a few bits differ from the reference. They are still valid frames for any decoder.
+## Performance and memory usage
 
-> [!IMPORTANT]
-> Both options change the size of the states. Define them for the whole project, not only for the codec's files.
+Cortex-M4, GCC 14.3, newlib-nano. 150 frames of `hts1a` (Codec2's standard test sample). Instructions were counted in an emulator (Unicorn),
+they are not clock cycles.
 
-No special compiler flags are needed. `-fsingle-precision-constant` (used by OpenRTX) is safe.
-`-ffast-math` would change the bitstream, so the build stops with an error if it is on.
+|                               | `main`, with FPU, *-Os* | `fixed-point`, no FPU, *-Os* | `fixed-point`, no FPU, *-O2* |
+|-------------------------------|-------------------------|------------------------------|------------------------------|
+| Encode a frame, avg / max     | 246k / 275k             | 251k / 280k                  | 218k / 245k                  |
+| Decode a frame, avg / max     | 266k / 334k             | 260k / 356k                  | 243k / 331k                  |
+| Encoder / decoder init        | 58k / 5k                | 3k / 1k                      | 2k / 1k                      |
+| Encoder / decoder state       | 14.8 / 10.2 KiB         | 5.1 / 3.4 KiB                | 5.1 / 3.4 KiB                |
+| Stack, encode / decode        | 1.0 / 5.1 KiB           | 0.5 / 1.1 KiB                | 0.6 / 1.1 KiB                |
+| Flash, with library functions | 25.8 KiB                | 17.4 KiB                     | 19.1 KiB                     |
 
-## Performance
-
-STM32F411RE at 100 MHz, FPU enabled, *-Os*, newlib-nano, KISS FFT in all builds.
-150 frames of `hts1a` (Codec2's standard test sample), timed per frame with the DWT cycle counter. One frame lasts 20 ms.
-
-|                           | Reference Codec2     | Codec2-mod     |
-|---------------------------|----------------------|----------------|
-| Encoder init              | 18.07 ms<sup>1</sup> | 0.90 ms        |
-| Decoder init              | 18.06 ms<sup>1</sup> | 0.08 ms        |
-| Encode, avg / max         | 14.50 / 17.35 ms     | 3.88 / 4.29 ms |
-| Decode, avg / max         | 14.71 / 17.97 ms     | 4.40 / 5.57 ms |
-| Encode speedup (avg)      | 1x                   | 3.7x           |
-| Decode speedup (avg)      | 1x                   | 3.3x           |
-| CPU load, enc + dec (avg) | 146.0 %              | 41.3 %         |
-
-At this clock the reference cannot encode and decode simultaneously in real time. Codec2-mod can, and needs less than half of the CPU time
-even in the worst case (9.9 ms of 20 ms).
-
-## Memory usage
-
-Same target and build settings:
-
-|                                          | Reference Codec2            | Codec2-mod |
-|------------------------------------------|-----------------------------|------------|
-| Flash (code + constant data)<sup>2</sup> | 167.2 KiB                   | 23.9 KiB   |
-| Encoder state                            | 30.0 KiB<sup>3</sup> (heap) | 14.8 KiB   |
-| Decoder state                            | (same instance)<sup>3</sup> | 10.2 KiB   |
-| Stack, encoder init                      | 8.5 KiB                     | 0.2 KiB    |
-| Stack, decoder init                      | 8.5 KiB                     | < 0.1 KiB  |
-| Stack, `codec2_encode()`                 | 14.1 KiB                    | 1.0 KiB    |
-| Stack, `codec2_decode()`                 | 14.4 KiB                    | 5.1 KiB    |
-| **RAM, encoder only**                    | 44 KiB                      | 15.8 KiB   |
-| **RAM, decoder only**                    | 44 KiB                      | 15.3 KiB   |
-| **RAM, both**                            | 44 KiB                      | 30 KiB     |
-
-RAM is the state plus the deepest stack.
-
-<sup>1</sup> The reference has a single `codec2_create()` for both directions. The time includes the heap allocation and freeing the previous instance with `codec2_destroy()`.  
-<sup>2</sup> From the linker map files. Includes the parts of libm, of the soft-float library and (for the reference) of the heap allocator that the codec pulls in.
-The reference cannot link only the 3200 bps mode, because `codec2_create()` refers to all modes.  
-<sup>3</sup> One instance holds both the encoder and the decoder state. The figure includes the allocator's overhead.
+`main` gains nothing from *-O2*.
 
 ## Compatibility
 
-The meaning, width and order of all bit fields in a frame are those of Codec2 3200. The encoder's output was compared bit by bit with `c2enc 3200`
-of the reference, built on x86-64 with glibc. With the default build options:
+The meaning, width and order of all bit fields in a frame are those of Codec2 3200. The encoder's output was compared bit by bit on x86-64
+with `c2enc 3200` of the reference, and with the reference built in double precision. The material is 187,500 frames (12,000,000 bits) of speech from 40 speakers.
 
-| Codec2-mod on | Test material          | Bits that differ |
-|---------------|------------------------|------------------|
-| STM32F411RE   | `hts1a`, 150 frames    | 0 of 9,600       |
-| x86-64        | speech, 187,500 frames | 4 of 12,000,000  |
+| Encoder                        | Differs from the reference | Differs from the double-precision reference |
+|--------------------------------|----------------------------|---------------------------------------------|
+| Reference                      | -                          | 16,852 bits (0.14 %)                        |
+| Codec2-mod, `main`             | 10 bits                    | 16,860 bits (0.14 %)                        |
+| Codec2-mod, `fixed-point`      | 21,014 bits (0.18 %)       | 5,560 bits (0.05 %)                         |
 
-The 4 bits come from the FFT: Codec2-mod uses one for real input, which rounds differently from the reference's complex one.
+The fixed-point encoder is closer to the exact result than the reference is. Most of the bits that differ come from rounding errors
+of the reference's single-precision LPC analysis. They are valid frames for any decoder.
+
+The output does not depend on the CPU or the compiler. It was checked to be identical on x86-64 and on an emulated Cortex-M4.
 
 Decoded audio is not required to match the reference sample by sample.
 
 ## How it works
 
-- **No doubles:** each double-precision expression of the reference is replaced by a single-precision one that gives the same result (`inc/exactf.h`), verified for every float in the range that the codec uses
-- **Constant tables:** the reference computes its windows and FFT tables with the C library's `cosf()` and `sinf()`, whose rounding differs between libraries, enough to change bits.
-  Codec2-mod stores the values that glibc returns (`src/tables.c`), unless `C2M_COMPUTE_TABLES` is set
-- **Shorter FFTs:** inputs that are always zero are skipped
-- **One mode only:** variables, code paths and state that the 3200 bps mode does not need are removed
+- **LSP quantization without `acos()`:** all borders between the quantizer's levels are multiples of 12.5 Hz, so the roots are compared directly with a table of cosines
+- **Radix-4 FFT with 16-bit twiddle factors:** one product takes one instruction on a Cortex-M4
+- **No FFT in the decoder:** the spectrum of the LPC filter and the sum of the harmonics are calculated directly
+- **Constant tables:** all windows and tables are read from flash, the states hold only signals
+- **Logarithmic energies and amplitudes:** no square roots
 
 ## Branches
 
-`main` and `split-no-doubles` contain the same code. `split-no-doubles` is kept for projects that follow it.
+- `main`: floating-point version
+- `split-no-doubles`: the same code as `main`, kept for projects that follow it
+- `fixed-point`: this version
+
 Other branches may contain experiments, potentially with a modified bitstream.
 
 ## Plans
@@ -155,6 +128,10 @@ Original project:
 
 Large portions of the code, algorithms, constants, and overall design originate from Codec2 and remain recognizably derived from it.  
 All original credit for the Codec2 design, algorithms, and implementation belongs to David Rowe and the Codec2 contributors.
+
+The fixed-point version also uses work of:
+- [codec2-vhf](https://github.com/imostlylurk/codec2-vhf), a fixed-point version of Codec2-mod: number formats, split multiplication, integer LSP search
+- the DM32 decoder by Henri Lavikainen, OH6HL: decoding without FFTs
 
 This repository exists to study, understand, optimize, and experimentally extend the Codec2 3200 bps mode.
 

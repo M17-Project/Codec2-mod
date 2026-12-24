@@ -1,260 +1,200 @@
 #include "codec2_internal.h"
 #include "synthesis.h"
+#include "tables.h"
 #include "util.h"
-#include "exactf.h"
-#include <string.h>
-#include <math.h>
 
-static void make_synthesis_window(float *restrict Pn)
+/* Update the background noise estimate in unvoiced frames.
+   Returns the amplitude below which the harmonics of a voiced frame are noise. */
+static uint32_t postfilter(codec2_decoder_t *restrict c2, const model_t *restrict model, const int32_t *restrict A)
 {
-	static const int n0 = N_SAMP / 2;
-	static const int n1 = 3 * N_SAMP / 2;
-	static const float inv_2TW = 1.0f / (2.0f * TW);
-
-	/* Generate Parzen window in time domain */
-	/* zero */
-	memset(Pn, 0, (n0 - TW) * sizeof(float));
-
-	/* ramp up */
-	for (int i = n0 - TW; i < n0 + TW; i++)
-		Pn[i] = (i - (n0 - TW)) * inv_2TW;
-
-	/* flat */
-	for (int i = n0 + TW; i < n1 - TW; i++)
-		Pn[i] = 1.0f;
-
-	/* ramp down */
-	for (int i = n1 - TW; i < n1 + TW; i++)
-		Pn[i] = ((n1 + TW) - i) * inv_2TW;
-
-	/* zero */
-	memset(&Pn[n1 + TW], 0, (2 * N_SAMP - (n1 + TW)) * sizeof(float));
-}
-
-static void sample_phase(
-	const model_t *restrict model,
-	complex_t *restrict H,
-	const complex_t *restrict A /* LPC analysis filter in freq domain */
-)
-{
-	const float k = MULF(model->Wo, FFT_1_R); // pre-compute
-
-	/* Sample phase at harmonics */
-	for (int m = 1; m <= model->L; m++)
-	{
-		int b = (int)(m * k + 0.5f);
-
-		// clamp b
-		if (b >= FFT_ENC / 2)
-			b = FFT_ENC / 2 - 1;
-
-		/* synth filter 1/A is opposite phase to analysis filter */
-		// H[m] = cconj(A[b])
-		H[m].r = A[b].r;
-		H[m].i = -A[b].i;
-	}
-}
-
-static void phase_synth_zero_order(
-	codec2_decoder_t *c2,
-	model_t *model,
-	float *ex_phase,    /* excitation phase of fundamental        */
-	const complex_t *H, /* L synthesis filter freq domain samples */
-	complex_t *P
-)
-{
-	complex_t Ex;
-	complex_t A_;
-
-	/*
-	   Update excitation fundamental phase track, this sets the position
-	   of each pitch pulse during voiced speech.  After much experiment
-	   I found that using just this frame's Wo improved quality for UV
-	   sounds compared to interpolating two frames Wo like this:
-
-	   ex_phase[0] += (*prev_Wo+model->Wo)*N_SAMP/2
-	*/
-	ex_phase[0] += (model->Wo) * N_SAMP;
-	ex_phase[0] = MULADDF(ex_phase[0], -floorf(MULADDF(0.5f, ex_phase[0], 1.0 / TWO_PI)), TWO_PI);
-	float phi0 = ex_phase[0];
-
-	static const float k = TWO_PI / CODEC2_RAND_MAX;
-
-	for (int m = 1; m <= model->L; m++)
-	{
-		float ph = model->voiced ? phi0 * m : k * (float)codec2_rand(&c2->next_rn);
-		codec2_sincosf(ph, &Ex.i, &Ex.r);
-
-		A_.r = H[m].r * Ex.r - H[m].i * Ex.i;
-		A_.i = H[m].i * Ex.r + H[m].r * Ex.i;
-
-		float inv = 1.0f / sqrtf(A_.r * A_.r + A_.i * A_.i + 1e-24f);
-		P[m].r = A_.r * inv;
-		P[m].i = A_.i * inv;
-	}
-}
-
-static void postfilter(codec2_decoder_t *restrict c2, model_t *restrict model, float *restrict bg_est, complex_t *restrict P)
-{
-	static const float k = TWO_PI / CODEC2_RAND_MAX;
+	if (model->voiced)
+		return fixed_exp2(c2->bg_est / 2 + BG_MARGIN, 8);
 
 	/* determine average energy across spectrum */
-	float e = 1e-12f;
+	int64_t sum = 0;
 	for (int m = 1; m <= model->L; m++)
-		e += model->A[m] * model->A[m];
+		sum += mul64(A[m], A[m]);
 
-	e = 10.0f * log10f(e / model->L);
+	int32_t e = ENERGY_ZERO;
+	if (sum > 0)
+		e = fixed_log2((uint64_t)sum) - 16 * 65536 - fixed_log2((uint64_t)model->L);
 
 	/* If beneath threshold, update bg estimate.  The idea
 	   of the threshold is to prevent updating during high level
 	   speech. */
-	if (!model->voiced)
-	{
-		if (e < (float)BG_THRESH)
-			*bg_est = DOT2F(*bg_est, 1.0 - BG_BETA, e, BG_BETA);
-	}
-	else
-	{
-		/* now mess with phases during voiced frames to make any harmonics
-		   less then our background estimate unvoiced. */
+	if (e < BG_THRESH)
+		c2->bg_est += (e - c2->bg_est) / 10;
 
-		float thresh = POW10F(exactf_adddiv(*bg_est, (float)BG_MARGIN, 20.0f));
-
-		for (int m = 1; m <= model->L; m++)
-		{
-			if (model->A[m] < thresh)
-			{
-				codec2_sincosf(k * (float)codec2_rand(&c2->next_rn), &P[m].i, &P[m].r);
-			}
-		}
-	}
+	return 0;
 }
 
-static void ear_protection(float *in_out, int n)
+static void ear_protection(int32_t *in_out, int n)
 {
-	float max_abs = 0.0f;
+	const int32_t limit = 30000 << 8;
+	int32_t max_abs = 0;
 
 	/* find maximum sample in frame */
 	for (int i = 0; i < n; i++)
 	{
-		float tmp = fabsf(in_out[i]);
+		int32_t tmp = abs32(in_out[i]);
 		if (tmp > max_abs)
 			max_abs = tmp;
 	}
 
-	if (max_abs <= 30000.0f)
+	if (max_abs <= limit)
 		return; // nothing to do here
-
-	/* determine how far above set point */
-	float over = max_abs / 30000.0f;
 
 	/* If we are x dB over set point we reduce level by 2x dB, this
 	   attenuates major excursions in amplitude (likely to be caused
 	   by bit errors) more than smaller ones */
-	if (over > 1.0f)
+	int32_t gain = (int32_t)(((int64_t)limit * (1 << 15)) / max_abs);
+	gain = (gain * gain) >> 15;
+
+	for (int i = 0; i < n; i++)
+		in_out[i] = mul16_shr(in_out[i], gain, 15);
+}
+
+typedef struct harmonic_t
+{
+	int32_t ac_as; /* a cos(phi) in the low half, a sin(phi) in the high half */
+	int32_t step;  /* 1024ths of a turn per sample */
+} __attribute__((may_alias)) harmonic_t;
+
+/*
+  Prepare the harmonics. The amplitudes are scaled to have a sum below 2^15, then their products
+  with Q15 factors can be summed in 32 bits.
+
+  Returns the number of harmonics. shift is the number of bits to shift the sums right by to get Q8.
+*/
+static int prepare_harmonics(
+	codec2_decoder_t *restrict c2,
+	const model_t *restrict model,
+	const int32_t *restrict A,
+	harmonic_t *restrict h,
+	int *restrict shift)
+{
+	const complex_t *Aw = c2->fft_buffer;
+	const uint32_t noise = postfilter(c2, model, A);
+	const int32_t step = mul_shr(model->Wo, WO_TO_BINS, 28); /* bins per harmonic, Q20 */
+	uint32_t sum = 1;
+	int count = 0;
+
+	/* excitation phase of the first harmonic */
+	c2->ex_phase += (uint32_t)mul_shr(model->Wo, WO_TO_PHASE, 24) * N_SAMP;
+
+	for (int m = 1; m <= model->L; m++)
+		sum += (uint32_t)A[m];
+	const int s = 17 - clz32(sum);
+
+	for (int m = 1; m <= model->L; m++)
 	{
-		float gain = 1.0f / (over * over);
-		for (int i = 0; i < n; i++)
-			in_out[i] *= gain;
+		int b = (m * step + (1 << 19)) >> 20;
+		if (b > FFT_DEC / 2 - 1)
+			b = FFT_DEC / 2 - 1;
+
+		/* Phase, 2^32 is a full turn. Harmonics weaker than the background noise get a random one,
+		   the others get the phase of the excitation and of the filter 1 / A(z). */
+		uint32_t phi = c2->ex_phase * (uint32_t)m;
+		const int is_noise = model->voiced && (uint32_t)A[m] < noise;
+
+		if (!model->voiced || is_noise)
+			phi = (uint32_t)codec2_rand(&c2->next_rn) * (UINT32_MAX / CODEC2_RAND_MAX);
+
+		const int32_t a = s > 0 ? (A[m] + (1 << (s - 1))) >> s : A[m] * (1 << -s);
+		if (a == 0)
+			continue;
+
+		if (!is_noise)
+			phi += fixed_atan2(-Aw[b].i, Aw[b].r);
+
+		/* interpolate between table entries */
+		const int32_t cs0 = c2m_cos_sin[phi >> 22];
+		const int32_t cs1 = c2m_cos_sin[((phi >> 22) + 1) & 1023];
+		const int32_t frac = (int32_t)((phi >> 7) & 0x7FFF);
+		const int32_t cos_phi = cos_q15(cs0) + (((cos_q15(cs1) - cos_q15(cs0)) * frac) >> 15);
+		const int32_t sin_phi = sin_q15(cs0) + (((sin_q15(cs1) - sin_q15(cs0)) * frac) >> 15);
+		const int32_t ac = (a * cos_phi + (1 << 14)) >> 15;
+		const int32_t as = (a * sin_phi + (1 << 14)) >> 15;
+
+		h[count].ac_as = (int32_t)((uint32_t)as << 16 | ((uint32_t)ac & 0xFFFF));
+		h[count].step = 2 * b;
+		count++;
+	}
+
+	/* a harmonic is a pair of bins, which doubles its amplitude */
+	*shift = 14 - s;
+
+	return count;
+}
+
+/*
+  Sum the harmonics for samples -79 to 79 around the centre of the frame, the rest is outside of the
+  synthesis window. With C = a cos(phi) cos(wn) and S = a sin(phi) sin(wn), sample n is C - S and
+  sample -n is C + S, so both are found at once. The idea to do this instead of an inverse FFT comes
+  from the DM32 decoder by Henri Lavikainen, OH6HL.
+*/
+static void sum_harmonics(const harmonic_t *restrict h, int count, alias_i32 *restrict after, alias_i32 *restrict before)
+{
+	const harmonic_t *end = h + count;
+
+	for (int n = 0; n < N_SAMP; n++)
+	{
+		int32_t d = 0, s = 0;
+
+		for (const harmonic_t *p = h; p < end; p++)
+			dual_mac(&d, &s, p->ac_as, c2m_cos_sin[(p->step * n) & 1023]);
+
+		after[n] = d;
+		before[n] = s;
 	}
 }
 
-static void synthesise(
-	codec2_decoder_t *c2,
-	kiss_fftr_cfg fftr_inv_cfg,
-	float *Sn_,					   /* time domain synthesised signal              */
-	const model_t *restrict model, /* ptr to model parameters for this frame      */
-	const float *restrict Pn,	   /* time domain Parzen window                   */
-	const complex_t *restrict P,
-	int shift					   /* flag used to handle transition frames       */
-)
+/* sample i of the synthesis window (a triangle of 160 samples) times x, in Q8 */
+static inline int32_t windowed(int32_t x, int i, int shift)
 {
-	// NOTE: lifetimes do not overlap
-	complex_t *Sw_ = c2->fft_buffer;	  /* DFT of synthesised signal */
-	float *sw_ = (float *)c2->fft_buffer; /* synthesised signal */
+	x = mul16_shr(x, (i <= N_SAMP ? i : 2 * N_SAMP - i) * 2048 / 5, 15);
 
-	if (shift)
-	{
-		/* Update memories */
-		memmove(Sn_, &Sn_[N_SAMP], (N_SAMP - 1) * sizeof(float));
-		Sn_[N_SAMP - 1] = 0.0f;
-	}
-
-	memset(Sw_, 0, (FFT_DEC / 2 + 1) * sizeof(complex_t)); // original Sw_ size was this
-
-	/* Now set up frequency domain synthesised speech */
-	const float Wo_bin = MULF(model->Wo, FFT_1_R);
-
-	for (int l = 1; l <= model->L; l++)
-	{
-		int b = (int)(l * Wo_bin + 0.5f); // FFT_DEC == FFT_ENC
-		if (b > ((FFT_DEC / 2) - 1))
-		{
-			b = (FFT_DEC / 2) - 1;
-		}
-		Sw_[b].r = model->A[l] * P[l].r;
-		Sw_[b].i = model->A[l] * P[l].i;
-	}
-
-	/* Perform inverse DFT */
-	kiss_fftri(fftr_inv_cfg, Sw_, sw_);
-
-	/* Overlap add to previous samples */
-	for (int i = 0; i < N_SAMP - 1; i++)
-	{
-		Sn_[i] += sw_[FFT_DEC - N_SAMP + 1 + i] * Pn[i];
-	}
-
-	float *restrict dst = &Sn_[N_SAMP - 1];
-	const float *restrict src = sw_;
-	const float *restrict win = &Pn[N_SAMP - 1];
-
-	if (shift)
-	{
-		for (int j = 0; j < N_SAMP + 1; j++)
-			dst[j] = src[j] * win[j];
-	}
-	else
-	{
-		for (int j = 0; j < N_SAMP + 1; j++)
-			dst[j] += src[j] * win[j];
-	}
+	return shift > 0 ? (x + (1 << (shift - 1))) >> shift : sat32((int64_t)x * (1 << -shift));
 }
 
 void synthesise_one_frame(
 	codec2_decoder_t *c2,
 	int16_t *speech,
-	model_t *model,
-	const complex_t *Aw,
-	float gain)
+	const model_t *model,
+	const int32_t *A)
 {
-	complex_t P[MAX_AMP + 1]; // harmonic phasors
-	complex_t *H = (complex_t *)c2->fft_buffer;
+	/* the spectrum is not needed when the harmonics are ready, the samples can overwrite it */
+	harmonic_t *h = (harmonic_t *)&c2->fft_buffer[FFT_DEC / 2 + 1];
+	alias_i32 *after = (alias_i32 *)c2->fft_buffer;
+	alias_i32 *before = &after[N_SAMP];
+	int32_t out[N_SAMP];
+	int shift;
 
-	sample_phase(model, H, Aw);
-	phase_synth_zero_order(c2, model, &c2->ex_phase, H, P);
-	postfilter(c2, model, &c2->bg_est, P);
-	synthesise(c2, c2->fftr_inv_cfg, c2->Sn_, model, c2->Pn, P, 1);
+	const int count = prepare_harmonics(c2, model, A, h, &shift);
+	sum_harmonics(h, count, after, before);
+
+	/* Overlap add to previous samples */
+	for (int i = 0; i < N_SAMP; i++)
+	{
+		int64_t x = windowed(before[N_SAMP - 1 - i], i, shift);
+
+		if (i < N_SAMP - 1)
+			x += c2->Sn_[i];
+
+		/* leave some room, ear_protection() deals with the rest */
+		out[i] = x > INT32_MAX ? INT32_MAX : x < -INT32_MAX ? -INT32_MAX : (int32_t)x;
+	}
+
+	/* the second half waits for the next frame */
+	for (int n = 1; n < N_SAMP; n++)
+		c2->Sn_[n - 1] = windowed(after[n], N_SAMP - 1 + n, shift);
+
+	ear_protection(out, N_SAMP);
 
 	for (int i = 0; i < N_SAMP; i++)
 	{
-		c2->Sn_[i] *= gain;
+		int32_t x = out[i] / 256;
+
+		speech[i] = (int16_t)(x > 32767 ? 32767 : x < -32767 ? -32767 : x);
 	}
-
-	ear_protection(c2->Sn_, N_SAMP);
-
-	for (int i = 0; i < N_SAMP; i++)
-	{
-		if (c2->Sn_[i] > 32767.0f)
-			speech[i] = 32767;
-		else if (c2->Sn_[i] < -32767.0f)
-			speech[i] = -32767;
-		else
-			speech[i] = c2->Sn_[i];
-	}
-}
-
-void synthesis_init(codec2_decoder_t *c2)
-{
-	make_synthesis_window(c2->Pn);
 }

@@ -1,202 +1,138 @@
 #include "codec2_internal.h"
+#include "fft_fixed.h"
 #include "nlp.h"
-#include "exactf.h"
-#include <string.h>
 #include "tables.h"
 
-const float nlp_fir[NLP_NTAP] = {
-    -1.0818124e-03f, -1.1008344e-03f, -9.2768838e-04f, -4.2289438e-04f,
-    5.5034190e-04f, 2.0029849e-03f, 3.7058509e-03f, 5.1449415e-03f,
-    5.5924666e-03f, 4.3036754e-03f, 8.0284511e-04f, -4.8204610e-03f,
-    -1.1705810e-02f, -1.8199275e-02f, -2.2065282e-02f, -2.0920610e-02f,
-    -1.2808831e-02f, 3.2204775e-03f, 2.6683811e-02f, 5.5520624e-02f,
-    8.6305944e-02f, 1.1480192e-01f, 1.3674206e-01f, 1.4867556e-01f,
-    1.4867556e-01f, 1.3674206e-01f, 1.1480192e-01f, 8.6305944e-02f,
-    5.5520624e-02f, 2.6683811e-02f, 3.2204775e-03f, -1.2808831e-02f,
-    -2.0920610e-02f, -2.2065282e-02f, -1.8199275e-02f, -1.1705810e-02f,
-    -4.8204610e-03f, 8.0284511e-04f, 4.3036754e-03f, 5.5924666e-03f,
-    5.1449415e-03f, 3.7058509e-03f, 2.0029849e-03f, 5.5034190e-04f,
-    -4.2289438e-04f, -9.2768838e-04f, -1.1008344e-03f, -1.0818124e-03f};
+/* the pitch is a bin of a 2560-point spectrum (512 points after decimation by 5), f0 = bin * 3.125 Hz */
+#define BIN_MIN (PE_FFT_SIZE * DEC / P_MAX)
+#define BIN_MAX (PE_FFT_SIZE * DEC / P_MIN)
 
-static float post_process_sub_multiples(complex_t *Fw, float gmax, int gmax_bin, float *prev_f0)
+static int post_process_sub_multiples(const alias_i64 *Fw, int64_t gmax, int gmax_bin, int prev_f0_bin)
 {
-    int min_bin, cmax_bin;
-    int mult;
-    float thresh, best_f0;
-    int b, bmin, bmax, lmax_bin;
-    float lmax;
-    int prev_f0_bin;
+    int cmax_bin = gmax_bin;
 
     /* post process estimate by searching submultiples */
-    mult = 2;
-    min_bin = PE_FFT_SIZE * DEC / P_MAX;
-    cmax_bin = gmax_bin;
-    prev_f0_bin = *prev_f0 * (PE_FFT_SIZE * DEC) / SAMP_RATE;
-
-    while (gmax_bin / mult >= min_bin)
+    for (int mult = 2; gmax_bin / mult >= BIN_MIN; mult++)
     {
-        b = gmax_bin / mult; /* determine search interval */
-        bmin = 4 * b / 5; /* 0.8 b */
-        bmax = 6 * b / 5; /* 1.2 b */
-        if (bmin < min_bin)
-            bmin = min_bin;
+        int b = gmax_bin / mult; /* determine search interval */
+        int bmin = 4 * b / 5;    /* 0.8 b */
+        int bmax = 6 * b / 5;    /* 1.2 b */
+        if (bmin < BIN_MIN)
+            bmin = BIN_MIN;
 
         /* lower threshold to favour previous frames pitch estimate,
             this is a form of pitch tracking */
+        int64_t thresh = (mul64((int32_t)(gmax >> 31), CNLP) << 11) +
+                         (mul64((int32_t)(gmax & INT32_MAX), CNLP) >> 20);
         if ((prev_f0_bin > bmin) && (prev_f0_bin < bmax))
-            thresh = MULF(gmax, CNLP * 0.5);
-        else
-            thresh = MULF(gmax, CNLP);
+            thresh >>= 1;
 
-        lmax = 0;
-        lmax_bin = bmin;
+        int64_t lmax = 0;
+        int lmax_bin = bmin;
         for (b = bmin; b <= bmax; b++) /* look for maximum in interval */
         {
-            if (Fw[b].r > lmax)
+            if (Fw[b] > lmax)
             {
-                lmax = Fw[b].r;
+                lmax = Fw[b];
                 lmax_bin = b;
             }
         }
 
-        if (lmax > thresh)
-        {
-            if (lmax_bin > 0 && lmax_bin < (PE_FFT_SIZE / 2) &&
-                lmax > Fw[lmax_bin - 1].r && lmax > Fw[lmax_bin + 1].r)
-            {
-                cmax_bin = lmax_bin;
-            }
-        }
-
-        mult++;
+        if (lmax > thresh && lmax > Fw[lmax_bin - 1] && lmax > Fw[lmax_bin + 1])
+            cmax_bin = lmax_bin;
     }
 
-    best_f0 = (float)cmax_bin * SAMP_RATE / (PE_FFT_SIZE * DEC);
-
-    return best_f0;
+    return cmax_bin;
 }
 
-float nlp(
+int nlp(
     nlp_t *restrict nlp,
-    const float *restrict Sn, /* input speech vector */
-    float *restrict pitch,    /* estimated pitch period in samples at current Fs    */
-    float *restrict prev_f0   /* previous pitch f0 in Hz, memory for pitch tracking */
+    const int16_t *restrict Sn, /* new input speech, N_SAMP samples */
+    int *restrict prev_f0_bin,  /* previous pitch, memory for pitch tracking */
+    complex_t *restrict buf     /* scratch, FFT_ENC + 2 values */
 )
 {
-    float notch;                      /* current notch filter output          */
-    complex_t *restrict Fw = nlp->Fw; /* DFT of squared signal (input/output) */
-    float gmax;
-    int gmax_bin;
-    float best_f0;
+    const int n = N_SAMP / DEC;
+    alias_i32 *sq = (alias_i32 *)buf;
 
-    const int m = M_PITCH;
-    const int n = N_SAMP;
-    static const int d = N_SAMP / DEC;
-    static const int START_POS = M_PITCH - N_SAMP;
+    memcpy(sq, nlp->sq, sizeof(nlp->sq));
 
-    /* Square, notch filter at DC, and LP filter vector */
-    /* Square latest input samples */
-    for (int i = START_POS; i < m; i++)
+    /* square latest input samples and apply the notch filter at DC */
+    for (int i = 0; i < N_SAMP; i++)
     {
-        nlp->sq[i] = Sn[i] * Sn[i];
+        int32_t x = Sn[i] * Sn[i];
+
+        /* the rounding error is carried over to the next sample, otherwise it would appear as DC */
+        int64_t acc = mul64(nlp->mem_y, COEFF) + nlp->mem_r;
+        nlp->mem_r = (int32_t)(acc & INT32_MAX);
+        nlp->mem_y = sat32((int64_t)x - nlp->mem_x + (acc >> 31));
+        nlp->mem_x = x;
+
+        sq[NLP_NTAP - 1 + i] = sat32((int64_t)nlp->mem_y + 1);
     }
 
-    for (int i = START_POS; i < m; i++)
-    { /* notch filter at DC */
-        notch = nlp->sq[i] - nlp->mem_x;
-        notch = MULADDF(notch, nlp->mem_y, COEFF);
-        nlp->mem_x = nlp->sq[i];
-        nlp->mem_y = notch;
-        nlp->sq[i] = notch + 1.0f; /* With 0 input vectors to codec,
-                                     kiss_fft() would take a long
-                                     time to execute when running in
-                                     real time.  Problem was traced
-                                     to kiss_fft function call in
-                                     this function. Adding this small
-                                     constant fixed problem.  Not
-                                     exactly sure why. */
-    }
+    /* decimating FIR filter */
+    memmove(nlp->sq_fir, nlp->sq_fir + n, (NDEC - n) * sizeof(int32_t));
 
-    /* decimating FIR filter, summed in the order of the reference */
-    /* push left */
-    memmove(nlp->sq_fir, nlp->sq_fir + d, (NDEC - d) * sizeof(float));
-
-    for (int i = 0; i < d; i++)
+    for (int i = 0; i < n; i++)
     {
-        const float *x = &nlp->sq[START_POS + DEC * i - (NLP_NTAP - 1)];
-        float acc = 0.0f;
+        const alias_i32 *a = &sq[DEC * i];
+        const alias_i32 *b = &sq[DEC * i + NLP_NTAP - 1];
+        int64_t acc = 1 << 19;
 
-        for (int j = 0; j < NLP_NTAP; j += 4)
+        for (int j = 0; j < NLP_NTAP / 2; j++)
         {
-            acc += x[j] * nlp_fir[j];
-            acc += x[j + 1] * nlp_fir[j + 1];
-            acc += x[j + 2] * nlp_fir[j + 2];
-            acc += x[j + 3] * nlp_fir[j + 3];
+            acc += mul64(*a++, c2m_nlp_fir[j]);
+            acc += mul64(*b--, c2m_nlp_fir[j]);
         }
 
-        nlp->sq_fir[NDEC - d + i] = acc; /* overwrite with d=16 fresh samples */
+        nlp->sq_fir[NDEC - n + i] = sat32(acc >> 20);
     }
 
-    /* Decimate and DFT */
+    memcpy(nlp->sq, &sq[N_SAMP], sizeof(nlp->sq));
+
+    /* Window and DFT. The sum of the window is below 2^20 (Q15), the FFT needs a sum of the input
+       magnitudes below 2^31. All decisions are based on ratios, so any scale will do. */
+    uint32_t peak = 1;
     for (int i = 0; i < NDEC; i++)
+        peak |= (uint32_t)abs32(nlp->sq_fir[i]);
+
+    int shift = 21 - clz32(peak);
+    if (shift < 0)
+        shift = 0;
+
+    alias_i32 *in = (alias_i32 *)buf;
+    for (int i = 0; i < NDEC / 2; i++)
     {
-        nlp->fftr_buff[i] = nlp->sq_fir[i] * nlp->w[i];
+        in[i] = (int32_t)(mul64(nlp->sq_fir[i], c2m_nlp_window[i]) >> shift);
+        in[NDEC - 1 - i] = (int32_t)(mul64(nlp->sq_fir[NDEC - 1 - i], c2m_nlp_window[i]) >> shift);
     }
 
-    kiss_fftr_head(nlp->fftr_cfg, nlp->fftr_buff, NDEC, Fw); /* the rest is zero */
+    fft_real_512(in, buf, &buf[FFT_ENC / 2 + 1], 1);
 
-    /* the peak search below looks at bins up to PE_FFT_SIZE * DEC / P_MIN and their neighbours */
-    for (int i = 0; i <= PE_FFT_SIZE * DEC / P_MIN + 1; i++)
-    {
-        Fw[i].r = Fw[i].r * Fw[i].r + Fw[i].i * Fw[i].i;
-    }
-
-    /* todo: express everything in f0, as pitch in samples is dep on Fs */
-    int pmin = P_MIN;
-    int pmax = P_MAX;
+    /* power spectrum, the search looks also at the neighbours of the bins in range */
+    alias_i64 *Fw = (alias_i64 *)&buf[FFT_ENC / 2 + 1];
+    for (int i = BIN_MIN - 1; i <= BIN_MAX + 1; i++)
+        Fw[i] = mul64(buf[i].r, buf[i].r) + mul64(buf[i].i, buf[i].i);
 
     /* find global peak */
-    gmax = 0.0f;
-    gmax_bin = PE_FFT_SIZE * DEC / pmax;
-    int lo = PE_FFT_SIZE * DEC / pmax;
-    int hi = PE_FFT_SIZE * DEC / pmin;
-    if (hi > PE_FFT_SIZE / 2)
-        hi = PE_FFT_SIZE / 2;
-
-    for (int i = lo; i <= hi; i++)
+    int64_t gmax = 0;
+    int gmax_bin = BIN_MIN;
+    for (int i = BIN_MIN; i <= BIN_MAX; i++)
     {
-        if (Fw[i].r > gmax)
+        if (Fw[i] > gmax)
         {
-            gmax = Fw[i].r;
+            gmax = Fw[i];
             gmax_bin = i;
         }
     }
 
-    best_f0 = post_process_sub_multiples(Fw, gmax, gmax_bin, prev_f0);
+    *prev_f0_bin = post_process_sub_multiples(Fw, gmax, gmax_bin, *prev_f0_bin);
 
-    /* Shift samples in buffer to make room for new samples */
-    for (int i = 0; i < START_POS; i++)
-        nlp->sq[i] = nlp->sq[i + n];
-
-    /* return pitch period in samples and F0 estimate */
-    *pitch = (float)SAMP_RATE / best_f0;
-
-    *prev_f0 = best_f0;
-
-    return (best_f0);
+    return *prev_f0_bin;
 }
 
 void nlp_init(nlp_t *nlp)
 {
-    memset(nlp->sq_fir, 0, sizeof(nlp->sq_fir));
-
-    for (int i = 0; i < NDEC; i++)
-    {
-        nlp->w[i] = 0.5f - 0.5f * NLP_WINDOW_COS(i);
-    }
-
-    memset(nlp->sq, 0, sizeof(nlp->sq));
-
-    nlp->mem_x = 0.0f;
-    nlp->mem_y = 0.0f;
+    memset(nlp, 0, sizeof(*nlp));
 }

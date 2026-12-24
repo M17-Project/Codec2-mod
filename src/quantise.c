@@ -1,6 +1,6 @@
 #include "codec2_internal.h"
 #include "quantise.h"
-#include "exactf.h"
+#include "util.h"
 
 static inline unsigned int binary_to_gray(unsigned int x)
 {
@@ -74,129 +74,113 @@ int unpack(
 	return (origWidth > 1) ? gray_to_binary(field) : field;
 }
 
-int encode_Wo(float Wo, uint8_t bits)
+int encode_Wo(int32_t Wo, uint8_t bits)
 {
-	int Wo_levels = 1 << bits;
+	const int Wo_levels = 1 << bits;
+	const int32_t range = W0_MAX - W0_MIN;
+	int32_t x = Wo - W0_MIN;
 
-	float norm = (Wo - (float)(REF_TWO_PI / P_MAX)) / ((float)(REF_TWO_PI / P_MIN) - (float)(REF_TWO_PI / P_MAX));
-	int index = (int)(Wo_levels * norm + 0.5f);
+	if (x < 0)
+		x = 0;
 
-	if (index < 0)
-		index = 0;
-	else if (index > Wo_levels - 1)
+	int index = (int)((x * (2 * Wo_levels) + (uint32_t)range) / (uint32_t)(2 * range));
+
+	if (index > Wo_levels - 1)
 		index = Wo_levels - 1;
 
 	return index;
 }
 
-float decode_Wo(int index, int bits)
+int32_t decode_Wo(int index, int bits)
 {
-	(void)bits; /* always WO_BITS */
-	const float step = (float)((W0_MAX - W0_MIN) / WO_LEVELS);
-
 	// note: the return value should be
-	// `W0_MIN + step * (index + 0.5f)`
+	// `W0_MIN + step * (index + 0.5)`
 	// to achieve symmetry with the encoder,
 	// but for some reason, it lowers ViSQOL MOS slightly
-	return MULADDF(step * index, 1.0f, W0_MIN);
+	return W0_MIN + (((W0_MAX - W0_MIN) * index) >> bits);
 }
 
-int encode_energy(float e, int bits)
+int encode_energy(int32_t e, int bits)
 {
 	const int e_levels = 1 << bits;
-	const float e_min = E_MIN_DB;
-	const float e_max = E_MAX_DB;
+	const int32_t range = (E_MAX_DB - E_MIN_DB) * 65536;
+	int32_t x = mul_shr(e, LOG2_TO_DB, 16) - E_MIN_DB * 65536;
 
-	float e_db = 10.0f * log10f(fmaxf(e, 1e-12f)); // avoid log(0)
-	float norm = (e_db - e_min) / (e_max - e_min);
+	if (x < 0)
+		x = 0;
+	if (x > range)
+		x = range;
 
-	int index = (int)(e_levels * norm + 0.5f);
+	int index = (int)(((uint32_t)x * (uint32_t)(2 * e_levels) + (uint32_t)range) / (uint32_t)(2 * range));
 
-	if (index < 0)
-		index = 0;
-	else if (index > e_levels - 1)
+	if (index > e_levels - 1)
 		index = e_levels - 1;
 
 	return index;
 }
 
-float decode_energy(int index, int bits)
+int32_t decode_energy(int index, int bits)
 {
-	const int e_levels = 1 << bits;
-	const float step = (float)(E_MAX_DB - E_MIN_DB) / e_levels;
+	int32_t e_db = E_MIN_DB * 65536 + (((E_MAX_DB - E_MIN_DB) * 65536 * index) >> bits);
 
-	// note: just like decode_Wo() above
-	// (index + 0.5f) would assure symmetry with the encoder
-	// but for some reason it breaks MOS
-	float e_db = (float)E_MIN_DB + step * index;
-	return POW10F(e_db / 10.0f);
+	return mul_shr(e_db, DB_TO_LOG2, 16);
 }
 
-void encode_lspds_scalar(int *indexes, const float *lsp)
+/* number of whole 12.5 Hz steps below the frequency given as its cosine in Q30 */
+static int lsp_steps(int32_t x)
 {
-	int last_q_hz = 0;
+	int lo = 0, hi = 320;
+
+	while (lo + 1 < hi)
+	{
+		int mid = (lo + hi) >> 1;
+		if (x <= lsp_cos(mid))
+			lo = mid;
+		else
+			hi = mid;
+	}
+
+	return lo;
+}
+
+void encode_lspds_scalar(int *indexes, const int32_t *lsp)
+{
+	int last_q = 0;
 
 	for (int i = 0; i < LPC_ORD; i++)
 	{
 		const uint16_t *cb = delta_lsp_cb[i];
-		float lsp_hz = MULF(lsp[i], 4000.0 / REF_PI);
-		float target = (i == 0) ? lsp_hz : (lsp_hz - (float)last_q_hz);
+
+		/* All codebook values are multiples of 25 Hz, so the borders between them are
+		   multiples of 12.5 Hz. It is enough to know between which two of them the LSP is.
+		   That is found with a table of cosines, no acos() is needed. */
+		int target = lsp_steps(lsp[i]) - last_q;
 
 		// given the Poisson-like probability density function of the LSF indices
 		// and strictly monotonic codebooks,
 		// it seems reasonable to use binary search
-		// indices for LSF 7, 8, and 9 (counting from 1)
-		// have high peaks at cb[31], so we can detect that early
-		// modes for LSF indices: {8, 4, 6, 11, 10, 8, 15, 13, 14, 11}
-		// (measured using 500 random files from LibriSpeech)
-		int best_j;
-
-		/* early saturation detection */
-		if (target <= (float)cb[0])
+		int lo = 0, hi = 32;
+		while (lo + 1 < hi)
 		{
-			best_j = 0;
-		}
-		else if (target >= (float)cb[31])
-		{
-			best_j = 31;
-		}
-		else
-		{
-			/* find first j such that cb[j] > target */
-			int lo = 0, hi = 31;
-			while (lo + 1 < hi)
-			{
-				int mid = (lo + hi) >> 1;
-				if ((float)cb[mid] <= target)
-					lo = mid;
-				else
-					hi = mid;
-			}
-
-			float e_lo = (float)cb[lo] - target;
-			float e_hi = (float)cb[hi] - target;
-
-			/* lower index wins ties */
-			best_j = (e_lo * e_lo <= e_hi * e_hi) ? lo : hi;
+			int mid = (lo + hi) >> 1;
+			if ((cb[mid - 1] + cb[mid]) / 25 <= target)
+				lo = mid;
+			else
+				hi = mid;
 		}
 
-		indexes[i] = best_j;
-
-		if (i == 0)
-			last_q_hz = cb[best_j];
-		else
-			last_q_hz += cb[best_j];
+		indexes[i] = lo;
+		last_q += cb[lo] * 2 / 25;
 	}
 }
 
-void decode_lspds_scalar(float *lsp_, const int *indexes)
+void decode_lspds_scalar(int *lsp_, const int *indexes)
 {
-	int lsp_hz = 0;
-	static const float k = C2_PI / 4000.0f;
+	int lsp = 0;
 
 	for (int i = 0; i < LPC_ORD; i++)
 	{
-		lsp_hz += delta_lsp_cb[i][indexes[i]];
-		lsp_[i] = k * (float)lsp_hz;
+		lsp += delta_lsp_cb[i][indexes[i]] * 2 / 25;
+		lsp_[i] = lsp;
 	}
 }

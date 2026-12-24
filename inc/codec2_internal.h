@@ -4,107 +4,80 @@
 /*
   This work uses code written by David Rowe VK5DGR et al.
   https://github.com/drowe67/codec2
+
+  Fixed-point version. All signals and parameters are integers:
+
+    speech                  Q0
+    analysis window         Q28
+    windowed speech, FFT    Q16
+    pitch period            Q12 samples
+    Wo                      Q24 radians
+    LPCs                    Q24
+    energies                log2, Q16
+    decoder LSPs            steps of 12.5 Hz
+    decoder amplitudes      Q8
+    decoder phases          2^32 is a full turn
+    synthesized speech      Q8
 */
 
 #include <stdint.h>
-#include <math.h>
+#include <string.h>
 
-#include "exactf.h"
-#include "kiss_fft.h"
-#include "kiss_fftr.h"
+#include "fixed.h"
 
-#define C2_PI DBL(3.14159265358979323846) /* not M_PI, see DBL() */
-
-#define TWO_PI (2.0f * C2_PI)
-
-/* pi as the reference encoder has it. Its last digits decide some rounding cases */
-#define REF_PI DBL(3.141592654)
-#define REF_TWO_PI DBL(6.283185307)
-
-#ifndef POW10F
-#define POW10F(x) powf(10.0f, (x))
-#endif
+#define PI_Q24 52707179
+#define TWO_PI_Q24 105414357
 
 #define BYTES_PER_FRAME 8
 #define SAMPLES_PER_FRAME (2 * N_SAMP)
 
-#define N_S DBL(0.01)
 #define MAX_AMP 80
 
 #define FFT_ENC 512
 #define FFT_DEC 512
-#ifndef V_THRESH
-#define V_THRESH 6.0
-#endif
 #define LPC_ORD 10
 
-#define P_MAX_S 0.0200f
-
-#define SAMP_RATE 8000
 #define N_SAMP 80
 #define M_PITCH 320
 #define P_MIN 20
 #define P_MAX 160
-#define W0_MIN ((2.0 * C2_PI) / 160.0)
-#define W0_MAX ((2.0 * C2_PI) / 20.0)
+#define W0_MIN 658840  /* 2 * pi / 160, Q24 */
+#define W0_MAX 5270718 /* 2 * pi / 20, Q24 */
 #define NW 279
 #define TW 40
 
-#define PMAX_M 320
-#define COEFF DBL(0.95)
 #define PE_FFT_SIZE 512
 #define DEC 5
 #define NDEC (M_PITCH / DEC)
-#define T DBL(0.1)
-#ifndef CNLP
-#define CNLP DBL(0.3)
-#endif
 #define NLP_NTAP 48
+#define WO_TO_BINS 1367130551 /* 512 / (2 * pi), Q24 */
+#define WO_TO_PHASE 683565276  /* 2^32 / (2 * pi) */
+#define WO_150HZ 1976519       /* 2 * pi * 150 / 8000, Q24 */
+
+#define COEFF 2040109466 /* 0.95, Q31 */
+#define CNLP 314573      /* 0.3, Q20 */
+
+/* voicing decision */
+#define V_THRESH 65226        /* 6 dB, Q14 */
+#define ERATIO_LOW_WO 26091   /* -4 dB, Q16 */
+#define WO_60HZ 790608        /* 2 * pi * 60 / 8000, Q24 */
 
 #define WO_BITS 7
-#define WO_LEVELS (1 << WO_BITS)
 #define E_BITS 5
-#define E_LEVELS (1 << E_BITS)
-#define E_MIN_DB -10.0
-#define E_MAX_DB 40.0
+#define E_MIN_DB -10
+#define E_MAX_DB 40
 #define LSPD_SCALAR_INDEXES 10
 
-#ifndef LPCPF_GAMMA
-#define LPCPF_GAMMA 0.5
-#endif
-#ifndef LPCPF_BETA
-#define LPCPF_BETA DBL(0.2)
-#endif
-/* power gain below 1 kHz, after the postfilter */
-#ifndef LPC_BASS_BOOST
-#define LPC_BASS_BOOST 1.96f
-#endif
-/* amplitude gain of the first harmonic when f0 < 150 Hz */
-#ifndef LPC_A1_GAIN
-#define LPC_A1_GAIN 0.032f
-#endif
-#define LPCPF_TWO_BETA (2.0 * LPCPF_BETA)
-#define LSP_DELTA1 DBL(0.01)
-#ifndef BG_THRESH
-#define BG_THRESH 40.0
-#endif
-#define BG_BETA DBL(0.1)
-#ifndef BG_MARGIN
-#define BG_MARGIN 6.0
-#endif
-#define LPC_ENERGY_FLOOR 0.0f /* the reference only traps e == 0 */
-
-#define FFT_R (TWO_PI / FFT_ENC)
-#define FFT_1_R (FFT_ENC / TWO_PI)
+/* the postfilter weight, (|A(z/gamma)|^2 / |A(z)|^2)^beta, uses gamma = 0.5 and beta = 0.2 */
+#define LPCPF_BETA 13107         /* 0.2, Q16 */
+#define LSP_DELTA1 10737418      /* 0.01, Q30 */
+#define BG_THRESH 870823         /* 40 dB, log2 of power, Q16 */
+#define BG_MARGIN 65312          /* 6 dB, log2 of amplitude, Q16 */
+#define DB_TO_LOG2 21771         /* log2(10) / 10, Q16 */
+#define LOG2_TO_DB 197283        /* 10 * log10(2), Q16 */
+#define ENERGY_ZERO (-40 * 65536) /* log2 of the energy of a silent frame */
 
 #define CODEC2_RAND_MAX 32767
-
-#define FFT_FWD_MEM_BYTES 4360
-#if C2M_FFT_TABLES_IN_FLASH
-#define FFTR_MEM_BYTES 2344
-#else
-#define FFTR_MEM_BYTES 5408
-#endif
 
 /* asserts */
 /* this is the exact Codec2 3200 bps configuration */
@@ -120,71 +93,50 @@ _Static_assert(NDEC == (M_PITCH / DEC), "NDEC must equal M_PITCH / DEC");
 _Static_assert(NLP_NTAP == 48, "NLP FIR unrolling assumes NLP_NTAP == 48");
 _Static_assert(WO_BITS <= 8, "encode_Wo() assumes <= 8-bit fields");
 _Static_assert(E_BITS <= 8, "encode_energy() assumes <= 8-bit fields");
-_Static_assert(TW <= N_SAMP / 2, "Parzen window ramp too long");
+_Static_assert(TW == N_SAMP / 2, "the synthesis window is a triangle");
 
 /* consts */
-extern const float nlp_fir[NLP_NTAP];
-extern const float bw_gamma[LPC_ORD + 1];
 extern const uint16_t delta_lsp_cb[LPC_ORD][32];
-
-typedef kiss_fft_cpx complex_t;
 
 typedef struct model_t
 {
-    float Wo;
+    int32_t Wo;
     int L;
-    float A[MAX_AMP + 1];
     int voiced;
 } model_t;
 
 typedef struct nlp_t
 {
-    float w[PMAX_M / DEC];
-    float sq[PMAX_M];
-    float sq_fir[NDEC];
-    float mem_x, mem_y;
-    kiss_fftr_cfg fftr_cfg;
-    float fftr_buff[NDEC];
-    complex_t Fw[PE_FFT_SIZE / 2 + 1];
+    int32_t sq[NLP_NTAP - 1]; /* filter memory */
+    int32_t sq_fir[NDEC];
+    int32_t mem_x, mem_y;
+    int32_t mem_r; /* rounding error of the notch filter */
 } nlp_t;
 
 typedef struct codec2_encoder_t
 {
-    float w[M_PITCH];
-    float W[FFT_ENC];
-    float Sn[M_PITCH];
+    int16_t Sn[M_PITCH];
     nlp_t nlp;
 
-    float prev_f0_enc;
+    int prev_f0_bin;
 
-    kiss_fftr_cfg fftr_fwd_cfg;
-
-    kiss_fft_cpx fft_buffer[FFT_ENC];
-
-    uint8_t fftr_fwd_mem[FFTR_MEM_BYTES];
+    _Alignas(8) complex_t fft_buffer[FFT_ENC + 2]; /* spectrum of 257 bins and 257 more values of scratch */
 } codec2_encoder_t;
 
 typedef struct codec2_decoder_t
 {
     uint32_t next_rn;
 
-    float Sn_[2 * N_SAMP];
-    float Pn[2 * N_SAMP];
+    int32_t Sn_[N_SAMP - 1]; /* second half of the previous frame */
 
-    float ex_phase;
-    float bg_est;
+    uint32_t ex_phase;
+    int32_t bg_est;
 
     model_t prev_model_dec;
-    float prev_lsps_dec[LPC_ORD];
-    float prev_e_dec;
+    int prev_lsps_dec[LPC_ORD];
+    int32_t prev_e_dec;
 
-    kiss_fftr_cfg fftr_fwd_cfg;
-    kiss_fftr_cfg fftr_inv_cfg;
-
-    kiss_fft_cpx fft_buffer[FFT_DEC];
-
-    uint8_t fftr_fwd_mem[FFTR_MEM_BYTES];
-    uint8_t fftr_inv_mem[FFTR_MEM_BYTES];
+    _Alignas(8) complex_t fft_buffer[FFT_DEC / 2 + 1 + FFT_DEC / 4]; /* spectrum of 257 bins and 256 32-bit values */
 } codec2_decoder_t;
 
 typedef struct codec2_t
@@ -192,7 +144,5 @@ typedef struct codec2_t
     codec2_encoder_t encoder;
     codec2_decoder_t decoder;
 } codec2_t;
-
-_Static_assert(sizeof(((codec2_t *)0)->encoder.fft_buffer) >= FFT_ENC * sizeof(kiss_fft_cpx), "fft_buffer too small for FFT_ENC scratch");
 
 #endif /* CODEC2_MOD_INTERNAL_H */

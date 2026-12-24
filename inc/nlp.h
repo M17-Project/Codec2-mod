@@ -3,11 +3,11 @@
 
 #include "codec2_internal.h"
 
-float nlp(
+int nlp(
     nlp_t *restrict nlp,
-    const float *restrict Sn, /* input speech vector */
-    float *restrict pitch,    /* estimated pitch period in samples at current Fs    */
-    float *restrict prev_f0   /* previous pitch f0 in Hz, memory for pitch tracking */
+    const int16_t *restrict Sn, /* new input speech, N_SAMP samples */
+    int *restrict prev_f0_bin,  /* previous pitch, memory for pitch tracking */
+    complex_t *restrict buf     /* scratch, FFT_ENC + 2 values */
 );
 
 void nlp_init(nlp_t *nlp);

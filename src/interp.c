@@ -1,7 +1,5 @@
 #include "codec2_internal.h"
 #include "interp.h"
-#include "exactf.h"
-#include <math.h>
 
 void interp_Wo(
     model_t *interp,              /* interpolated model params */
@@ -19,7 +17,7 @@ void interp_Wo(
     if (interp->voiced)
     {
         if (prev->voiced && next->voiced)
-            interp->Wo = prev->Wo + 0.5f * (next->Wo - prev->Wo); // simple average, but disguised
+            interp->Wo = (prev->Wo + next->Wo) / 2;
         if (!prev->voiced && next->voiced)
             interp->Wo = next->Wo;
         if (prev->voiced && !next->voiced)
@@ -27,26 +25,26 @@ void interp_Wo(
     }
     else
     {
-        interp->Wo = (float)W0_MIN;
+        interp->Wo = W0_MIN;
     }
 
-    interp->L = DIVINTF(C2_PI, interp->Wo);
+    interp->L = PI_Q24 / interp->Wo;
 }
 
-float interp_energy(
-    float prev_e, /* previous energy */
-    float next_e  /* next energy */
+int32_t interp_energy(
+    int32_t prev_e, /* previous energy, log2 */
+    int32_t next_e  /* next energy, log2 */
 )
 {
-    return sqrtf(prev_e * next_e);
+    return (prev_e + next_e) / 2;
 }
 
 void interpolate_lsp(
-    float *interp,              /* interpolated LSPs */
-    const float *restrict prev, /* prev LSPs */
-    const float *restrict next  /* next LSPs */
+    int *interp,              /* interpolated LSPs */
+    const int *restrict prev, /* prev LSPs */
+    const int *restrict next  /* next LSPs */
 )
 {
     for (int i = 0; i < LPC_ORD; i++)
-        interp[i] = prev[i] + 0.5f * (next[i] - prev[i]); // simple average, disguised
+        interp[i] = (prev[i] + next[i]) / 2;
 }
