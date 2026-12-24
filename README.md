@@ -133,7 +133,11 @@ Decoded audio is not required to match the reference sample by sample.
 
 ## Branches
 
-`main` and `split-no-doubles` contain the same code. `split-no-doubles` is kept for projects that follow it.
+- `main`: floating-point version, for cores with a single-precision FPU
+- [`fixed-point`](https://github.com/M17-Project/Codec2-mod/tree/fixed-point): integer-only version, for cores without an FPU or when RAM is tight.
+  Same API and bitstream format, but about 0.18 % of the encoder's output bits differ from the reference
+- `split-no-doubles`: the same code as `main`, kept for projects that follow it
+
 Other branches may contain experiments, potentially with a modified bitstream.
 
 ## Plans
